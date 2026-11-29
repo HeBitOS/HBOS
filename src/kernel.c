@@ -160,7 +160,13 @@ void kmain(void *mbi) {
     // 自测: POSIX open/read/write/close/stat/unlink 冒烟测试
     vfs_init();
     task_init();
+    int_enable();
     net_init();
+    {
+        extern int linux_net_stack_load(void);
+        if (linux_net_stack_load() < 0)
+            serial_print("[MODULE] linux-net-stack load failed\n");
+    }
     /* 静态配置 IPv4（QEMU user-net 的固定约定）：
      *   guest 10.0.2.15 / 24，网关 10.0.2.2，DNS 10.0.2.3
      * 之前开机从不调用 net_configure()/net_dhcp()，所以 guest 永远没有 IP，
@@ -205,8 +211,8 @@ void kmain(void *mbi) {
             /* 重试多次：硬件确认能收到帧（rx0_status 的 DD=1），
              * 但第一次 ping 常在 ARP 应答到达前就超时了（单核、软件栈）。 */
             int pong = -1;
-            for (int attempt2 = 0; attempt2 < 6; attempt2++) {
-                pong = net_ping(gw, 1500);
+            for (int attempt2 = 0; attempt2 < 2; attempt2++) {
+                pong = net_ping(gw, 500);
                 if (pong == 0) {
                     serial_print("[KERN] net: ping OK on attempt ");
                     { char b[4]; b[0]=(char)('1'+attempt2); b[1]=0; serial_print(b); }

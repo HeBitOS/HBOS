@@ -161,9 +161,13 @@ def main() -> int:
     if hbfs_sectors <= 1 + HBFS_TABLE_SECTORS + MAX_FILES * HBFS_FILE_SECTORS:
         raise SystemExit("image too small for FAT boot partition + HBFS")
 
-    with open(args.image, "wb") as f:
-        f.truncate(size)
-
+    import os
+    os.makedirs(os.path.dirname(args.image), exist_ok=True)
+    # 先确保文件存在（空文件）
+    if not os.path.exists(args.image):
+        open(args.image, 'a').close()  # 'a' 模式通常也会创建，但如果 'a' 也失败，说明是更基础的限制
+    with open(args.image, "r+b") as f:
+        f.truncate(size)  
     if args.mode == "uefi":
         write_gpt(args.image, total_sectors, hbfs_sectors)
     else:

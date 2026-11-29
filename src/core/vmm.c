@@ -24,6 +24,8 @@
 
 #include "vmm.h"
 #include "pmm.h"
+#include "task.h"
+#include "../smp.h"
 #include "../string.h"
 #include "../graphics/graphics.h"
 
@@ -146,6 +148,13 @@ static void vmm_flush_tlb(void) {
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
 
+static void vmm_sync_shared_tlb(void) {
+    task_t *self = task_current();
+    if (self && self->mm && self->mm->refs > 1 &&
+        self->mm->pml4_phys == vmm_active_pml4_phys())
+        smp_tlb_shootdown_mm(self->mm->pml4_phys);
+}
+
 /**
  * 精确刷新单个虚拟地址的 TLB 条目（invlpg）。
  * 单页 map/unmap/protect 只影响一个线性地址，无需全量刷新；
@@ -175,6 +184,63 @@ void vmm_init(uint64_t p4_phys) {
  * @param flags      页标志 (VMM_P | VMM_W | VMM_U 等)
  * @return 0 成功, -1 失败
  */
+static int vmm_split_large_page(uint64_t virt_2mb_aligned);
+
+static pte_t *vmm_get_pde(uint64_t virt_addr) {
+    pte_t *pml4 = vmm_active_pml4();
+    if (!pml4) return NULL;
+    pte_t *pml4e = &pml4[VMM_IDX(virt_addr, VMM_PML4)];
+    if (!(*pml4e & VMM_P)) return NULL;
+    pte_t *pdpt = (pte_t *)(uintptr_t)(*pml4e & ~0xFFFULL);
+    pte_t *pdpte = &pdpt[VMM_IDX(virt_addr, VMM_PDPT)];
+    if (!(*pdpte & VMM_P) || (*pdpte & VMM_PS)) return NULL;
+    pte_t *pd = (pte_t *)(uintptr_t)(*pdpte & ~0xFFFULL);
+    return &pd[VMM_IDX(virt_addr, VMM_PD)];
+}
+
+bool vmm_pde_present(uint64_t virt_2mb_aligned) {
+    pte_t *pde = vmm_get_pde(virt_2mb_aligned);
+    return pde && (*pde & VMM_P);
+}
+
+int vmm_map_huge_2mb(uint64_t virt_addr, uint64_t phys_addr, uint64_t flags) {
+    if (!phys_addr || (virt_addr & 0x1FFFFFULL) || (phys_addr & 0x1FFFFFULL))
+        return -1;
+    pte_t *pml4 = vmm_active_pml4();
+    if (!pml4) return -1;
+
+    pte_t *pml4e = &pml4[VMM_IDX(virt_addr, VMM_PML4)];
+    if (!(*pml4e & VMM_P)) {
+        uint64_t pt = pmm_alloc_page();
+        if (!pt) return -1;
+        memset((void *)(uintptr_t)pt, 0, PAGE_SIZE);
+        *pml4e = pt | VMM_P | VMM_W | (flags & VMM_U);
+    } else {
+        *pml4e |= (flags & (VMM_W | VMM_U));
+    }
+    pte_t *pdpt = (pte_t *)(uintptr_t)(*pml4e & ~0xFFFULL);
+
+    pte_t *pdpte = &pdpt[VMM_IDX(virt_addr, VMM_PDPT)];
+    if (!(*pdpte & VMM_P)) {
+        uint64_t pt = pmm_alloc_page();
+        if (!pt) return -1;
+        memset((void *)(uintptr_t)pt, 0, PAGE_SIZE);
+        *pdpte = pt | VMM_P | VMM_W | (flags & VMM_U);
+    } else {
+        if (*pdpte & VMM_PS) return -1;
+        *pdpte |= (flags & (VMM_W | VMM_U));
+    }
+    pte_t *pd = (pte_t *)(uintptr_t)(*pdpte & ~0xFFFULL);
+
+    pte_t *pde = &pd[VMM_IDX(virt_addr, VMM_PD)];
+    if (*pde & VMM_P) return -1;
+    uint64_t permitted = flags & (0xFFFULL & ~(uint64_t)VMM_PS);
+    if (g_nx_enabled) permitted |= (flags & VMM_NX);
+    *pde = (phys_addr & ~0x1FFFFFULL) | permitted | VMM_PS | VMM_P;
+    vmm_invlpg(virt_addr);
+    return 0;
+}
+
 int vmm_map_page(uint64_t virt_addr, uint64_t phys_addr, uint64_t flags) {
     /* 物理地址 0 是非法映射目标：PMM 的空闲页链表不会把 0 当有效页返回，
      * 任何映射到物理 0 的页表项都是 bug。这里直接拒绝并留一行日志。
@@ -241,6 +307,9 @@ void vmm_set_nx_enabled(bool enabled) {
 }
 
 uint64_t vmm_get_page_flags(uint64_t virt_addr) {
+    pte_t *pde = vmm_get_pde(virt_addr);
+    if (pde && (*pde & VMM_P) && (*pde & VMM_PS))
+        return *pde & (0xFFFULL | VMM_NX);
     pte_t *pte = vmm_get_pte(virt_addr, false, 0);
     if (!pte || !(*pte & VMM_P)) return 0;
     return *pte & (0xFFFULL | VMM_NX);
@@ -268,6 +337,10 @@ static int vmm_resolve_cow(uint64_t virt_addr, bool force) {
                (const void *)(uintptr_t)old_phys, PAGE_SIZE);
         *pte = (old_entry & ~(VMM_PHYS_MASK | VMM_COW | VMM_COW_W)) |
                new_phys | VMM_W | VMM_OWNED;
+        /* Other threads in this mm must stop reading the old physical page
+         * before its reference can be returned to the allocator. */
+        vmm_invlpg(page_addr);
+        vmm_sync_shared_tlb();
         pmm_free_page(old_phys);
     }
     __asm__ volatile("invlpg (%0)" :: "r"((void *)(uintptr_t)page_addr) :
@@ -276,6 +349,14 @@ static int vmm_resolve_cow(uint64_t virt_addr, bool force) {
 }
 
 int vmm_handle_cow_fault(uint64_t virt_addr) {
+    task_mm_t *locked_mm __attribute__((cleanup(task_mm_unlock))) =
+        task_mm_lock_current();
+    /* A peer may already have resolved this fault while we waited. */
+    pte_t *pte = vmm_get_pte(virt_addr, false, 0);
+    if (pte && (*pte & (VMM_P | VMM_U | VMM_W)) == (VMM_P | VMM_U | VMM_W)) {
+        vmm_invlpg(virt_addr);
+        return 1;
+    }
     return vmm_resolve_cow(virt_addr, false);
 }
 
@@ -284,6 +365,10 @@ int vmm_make_page_private(uint64_t virt_addr) {
 }
 
 int vmm_protect_page(uint64_t virt_addr, uint64_t flags) {
+    pte_t *pde = vmm_get_pde(virt_addr);
+    if (pde && (*pde & VMM_P) && (*pde & VMM_PS)) {
+        if (vmm_split_large_page(virt_addr & ~0x1FFFFFULL) < 0) return -1;
+    }
     pte_t *pte = vmm_get_pte(virt_addr, false, 0);
     if (!pte || !(*pte & VMM_P)) return -1;
     if ((flags & VMM_W) && (*pte & VMM_COW)) {
@@ -297,39 +382,134 @@ int vmm_protect_page(uint64_t virt_addr, uint64_t flags) {
     if (!(flags & VMM_W)) *pte &= ~VMM_COW_W;
     __asm__ volatile("invlpg (%0)" :: "r"((void *)(uintptr_t)virt_addr) :
                      "memory");
+    vmm_sync_shared_tlb();
     return 0;
+}
+
+void vmm_protect_range(uint64_t virt_addr, uint64_t length, uint64_t flags) {
+    uint64_t permissions = flags & (VMM_W | VMM_U);
+    if (g_nx_enabled) permissions |= flags & VMM_NX;
+    int changed = 0;
+    for (uint64_t offset = 0; offset < length; ) {
+        uint64_t va = virt_addr + offset;
+        pte_t *pde = vmm_get_pde(va);
+        if (pde && (*pde & VMM_P) && (*pde & VMM_PS)) {
+            if ((va & 0x1FFFFFULL) == 0 && (length - offset) >= 0x200000ULL) {
+                *pde = (*pde & ~(VMM_W | VMM_U | VMM_NX)) | permissions;
+                if (!(flags & VMM_W)) *pde &= ~VMM_COW_W;
+                vmm_invlpg(va);
+                changed = 1;
+                offset += 0x200000ULL;
+                continue;
+            }
+            if (vmm_split_large_page(va & ~0x1FFFFFULL) < 0) {
+                offset += PAGE_SIZE;
+                continue;
+            }
+        }
+        pte_t *pte = vmm_get_pte(va, false, 0);
+        if (pte && (*pte & VMM_P)) {
+            *pte = (*pte & ~(VMM_W | VMM_U | VMM_NX)) | permissions;
+            if (!(flags & VMM_W)) *pte &= ~VMM_COW_W;
+            vmm_invlpg(va);
+            changed = 1;
+        }
+        offset += PAGE_SIZE;
+    }
+    if (changed) vmm_sync_shared_tlb();
 }
 
 /**
  * 取消虚拟地址的映射
  */
 void vmm_unmap_page(uint64_t virt_addr) {
+    pte_t *pde = vmm_get_pde(virt_addr);
+    if (pde && (*pde & VMM_P) && (*pde & VMM_PS)) {
+        if (vmm_split_large_page(virt_addr & ~0x1FFFFFULL) < 0) return;
+    }
     pte_t *pte = vmm_get_pte(virt_addr, false, 0);
     if (!pte) return;
     *pte = 0;
     vmm_invlpg(virt_addr);          /* 单页精确刷新 */
+    vmm_sync_shared_tlb();
 }
 
 void vmm_release_page(uint64_t virt_addr) {
+    pte_t *pde = vmm_get_pde(virt_addr);
+    if (pde && (*pde & VMM_P) && (*pde & VMM_PS)) {
+        if (vmm_split_large_page(virt_addr & ~0x1FFFFFULL) < 0) return;
+    }
     pte_t *pte = vmm_get_pte(virt_addr, false, 0);
     if (!pte || !(*pte & VMM_P)) return;
     uint64_t entry = *pte;
     *pte = 0;
     __asm__ volatile("invlpg (%0)" :: "r"((void *)(uintptr_t)virt_addr) :
                      "memory");
-    /* 只有"本 PTE 独占"的页才能归还物理页。
-     *
-     * 共享文件页（只读代码页等）会被多个进程/多个核同时映射，物理页的
-     * 引用计数 > 1。旧实现只看 VMM_OWNED 就 pmm_free_page()，一旦某个 PTE
-     * 还带着 OWNED 位（例如私有副本被替换成共享页时的清理路径），
-     * 就会把别人正在执行的代码页归还掉 —— 另一个进程随即执行已释放内存，
-     * 表现为 **Invalid Opcode**（实测 -smp 2 下 plasmashell 就是这样崩的）。
-     */
-    if (entry & VMM_OWNED) {
-        uint64_t phys = entry & VMM_PHYS_MASK;
-        if (pmm_page_refcount(phys) <= 1)
-            pmm_free_page(phys);
+    vmm_sync_shared_tlb();
+    /* Each owned PTE contributes one PMM reference. pmm_free_page drops
+     * that reference and frees only at zero, including shared COW pages. */
+    if (entry & VMM_OWNED)
+        pmm_free_page(entry & VMM_PHYS_MASK);
+}
+
+size_t vmm_release_range(uint64_t virt_addr, size_t pages) {
+    if (!pages) return 0;
+    size_t freed_owned = 0;
+    uint64_t batch[64];
+    size_t i = 0;
+    while (i < pages) {
+        uint64_t va_chk = virt_addr + i * PAGE_SIZE;
+        pte_t *pde = vmm_get_pde(va_chk);
+        if (pde && (*pde & VMM_P) && (*pde & VMM_PS)) {
+            if ((va_chk & 0x1FFFFFULL) == 0 && (pages - i) >= 512) {
+                uint64_t entry = *pde;
+                *pde = 0;
+                vmm_invlpg(va_chk);
+                vmm_sync_shared_tlb();
+                if (entry & VMM_OWNED) {
+                    pmm_free_blocks(entry & VMM_PHYS_MASK & ~0x1FFFFFULL, 512);
+                    freed_owned += 512;
+                }
+                i += 512;
+                continue;
+            }
+            if (vmm_split_large_page(va_chk & ~0x1FFFFFULL) < 0) {
+                i++;
+                continue;
+            }
+        }
+        size_t n_owned = 0;
+        int unmapped = 0;
+        while (i < pages && n_owned < 64) {
+            uint64_t va = virt_addr + i * PAGE_SIZE;
+            if ((va & 0x1FFFFFULL) == 0 && (pages - i) >= 512) {
+                pte_t *hp = vmm_get_pde(va);
+                if (hp && (*hp & VMM_P) && (*hp & VMM_PS)) break;
+            }
+            pte_t *hp = vmm_get_pde(va);
+            if (hp && (*hp & VMM_P) && (*hp & VMM_PS)) {
+                if (vmm_split_large_page(va & ~0x1FFFFFULL) < 0) {
+                    i++;
+                    continue;
+                }
+            }
+            i++;
+            pte_t *pte = vmm_get_pte(va, false, 0);
+            if (!pte || !(*pte & VMM_P)) continue;
+            uint64_t entry = *pte;
+            *pte = 0;
+            vmm_invlpg(va);
+            unmapped = 1;
+            if (entry & VMM_OWNED) {
+                batch[n_owned++] = entry & VMM_PHYS_MASK;
+                freed_owned++;
+            }
+        }
+        if (unmapped) vmm_sync_shared_tlb();
+        for (size_t k = 0; k < n_owned; k++)
+            pmm_free_page(batch[k]);
     }
+    return freed_owned;
 }
 
 /**
@@ -416,6 +596,19 @@ static uint64_t clone_table(uint64_t source_phys, int level,
             if (copy_user_pages && (entry & VMM_OWNED) &&
                 (entry & VMM_U)) {
                 uint64_t physical = entry & VMM_PHYS_MASK;
+                /* Kernel copyout currently writes directly with CR0.WP=0.
+                 * Writable pages therefore need a private child copy now;
+                 * sharing them would let read/recv/stat corrupt the parent's
+                 * stack or heap without triggering a user COW fault. */
+                if (entry & (VMM_W | VMM_COW_W)) {
+                    uint64_t page = pmm_alloc_page();
+                    if (!page) goto fail;
+                    memcpy((void *)(uintptr_t)page,
+                           (const void *)(uintptr_t)physical, PAGE_SIZE);
+                    destination[index] = (entry & ~(VMM_PHYS_MASK | VMM_COW | VMM_COW_W)) |
+                                          page | VMM_W | VMM_OWNED;
+                    continue;
+                }
                 if (pmm_retain_page(physical) < 0) goto fail;
                 uint64_t shared = entry | VMM_COW;
                 if (entry & VMM_W)
@@ -437,10 +630,18 @@ static uint64_t clone_table(uint64_t source_phys, int level,
         }
 
         if ((level == VMM_PDPT || level == VMM_PD) && (entry & VMM_PS)) {
-            /* HBOS does not create owned user large pages.  Boot/kernel large
-             * mappings are borrowed and may be copied verbatim. */
-            if (!(omit_user_pages && (entry & VMM_U)))
-                destination[index] = entry;
+            if (omit_user_pages && (entry & VMM_U)) continue;
+            if (level == VMM_PD && copy_user_pages && (entry & VMM_OWNED)) {
+                uint64_t src_phys = entry & VMM_PHYS_MASK & ~0x1FFFFFULL;
+                uint64_t new_phys = pmm_alloc_aligned_blocks(512, 512);
+                if (!new_phys) goto fail;
+                memcpy((void *)(uintptr_t)new_phys,
+                       (const void *)(uintptr_t)src_phys, 2ULL * 1024 * 1024);
+                destination[index] = new_phys | (entry & (0xFFFULL | VMM_NX)) |
+                                     VMM_PS | VMM_OWNED;
+                continue;
+            }
+            destination[index] = entry;
             continue;
         }
 
@@ -465,6 +666,9 @@ static void destroy_table(uint64_t table_phys, int level) {
         if (level == VMM_PT) {
             if (entry & VMM_OWNED)
                 pmm_free_page(entry & VMM_PHYS_MASK);
+        } else if (level == VMM_PD && (entry & VMM_PS)) {
+            if (entry & VMM_OWNED)
+                pmm_free_blocks(entry & VMM_PHYS_MASK & ~0x1FFFFFULL, 512);
         } else if (!((level == VMM_PDPT || level == VMM_PD) &&
                      (entry & VMM_PS))) {
             destroy_table(entry & VMM_PHYS_MASK, level + 1);
@@ -509,7 +713,10 @@ uint64_t vmm_create_address_space(void) {
 
 uint64_t vmm_clone_address_space(uint64_t src_p4_phys) {
     uint64_t clone = clone_lower_half(src_p4_phys, true, false);
-    if (clone && src_p4_phys == vmm_active_pml4_phys()) vmm_flush_tlb();
+    /* Even a partial clone can have write-protected source PTEs. Parent
+     * pthreads on other CPUs must observe COW before the child is published. */
+    if (src_p4_phys == vmm_active_pml4_phys()) vmm_flush_tlb();
+    vmm_sync_shared_tlb();
     return clone;
 }
 
@@ -583,7 +790,7 @@ static int vmm_split_large_page(uint64_t virt_2mb_aligned) {
 
     uint64_t large_phys_base =
         *pde & VMM_PHYS_MASK & ~((1ULL << 21) - 1);
-    uint64_t flags = *pde & 0xFFFULL & ~(uint64_t)VMM_PS;
+    uint64_t flags = (*pde & (0xFFFULL | VMM_NX)) & ~(uint64_t)VMM_PS;
 
     uint64_t new_pt_phys = pmm_alloc_page();
     if (!new_pt_phys) return -1;
@@ -594,6 +801,7 @@ static int vmm_split_large_page(uint64_t virt_2mb_aligned) {
 
     *pde = new_pt_phys | (flags & (VMM_W | VMM_U)) | VMM_P;
     vmm_flush_tlb();
+    vmm_sync_shared_tlb();
     return 0;
 }
 

@@ -63,6 +63,13 @@ static filesystem_t fs;           /**< 全局文件系统实例 */
  * 而槽位是在 [0, MAX_FILES) 里挑第一个空位填的，所以可能落在 file_count
  * 之后。任何"扫全表"的地方都必须用这个上界，否则刚插进去的条目扫不到。 */
 static uint32_t fs_high_water;    /**< 已用槽位上界（全表扫描的上界） */
+/* VFS serializes namespace operations. Rebuild this exact-name index when
+ * slots change; missing library/QML probes must not scan the whole rootfs. */
+#define FS_NAME_BUCKETS (FS_MAX_FILES * 2u)
+static uint32_t fs_name_index[FS_NAME_BUCKETS];
+static uint32_t fs_name_index_count;
+static uint32_t fs_name_index_water;
+static int fs_name_index_valid;
 static uint8_t fs_table_full_reported; /**< 文件表溢出只报一次的闸门 */
 static fs_backend_t fs_backend = FS_BACKEND_RAM; /**< 当前文件系统后端类型 */
 static uint8_t ramfs_storage[RAMFS_MAX_FILES][RAMFS_MAX_FILE_SIZE]; /**< ramfs 模式下的文件数据存储区 */
@@ -111,6 +118,20 @@ static void fs_put_u32(uint32_t v) {
     int n = 0;
     do { b[n++] = (char)('0' + v % 10); v /= 10; } while (v);
     while (n--) console_write(&b[n], 1);
+}
+
+static void fs_runtime_create_diag(const char *path, const char *stage,
+                                   int error) {
+    static uint32_t budget = 8;
+    if (!path || !strstr(path, ".runtime") || !budget) return;
+    budget--;
+    fs_puts("[EXT2_CREATE_DIAG] path="); fs_puts(path);
+    fs_puts(" stage="); fs_puts(stage);
+    fs_puts(" err="); fs_put_u32((uint32_t)(error < 0 ? -error : error));
+    fs_puts(" files="); fs_put_u32(fs.file_count);
+    fs_puts(" high="); fs_put_u32(fs_high_water);
+    fs_puts(" free-inodes="); fs_put_u32(ext2_fs.sb.s_free_inodes_count);
+    fs_puts("\n");
 }
 
 /* 分区表解析用的读扇区回调（partition.c 与块设备解耦，见 partition.h）。 */
@@ -247,6 +268,7 @@ static file_t *fs_claim_slot(uint32_t limit) {
 static void fs_reset_ram(void) {
     fs.file_count = 0;
     fs_high_water = 0;
+    fs_name_index_valid = 0;
     fs.total_sectors = 0;
     fs_backend = FS_BACKEND_RAM;
     hbfs_start_lba = HBFS_DEFAULT_START_LBA;
@@ -336,6 +358,7 @@ static int hbfs_load_table(void) {
 static void hbfs_rebuild_files_from_table(void) {
     fs.file_count = 0;
     fs_high_water = 0;
+    fs_name_index_valid = 0;
     for (uint32_t i = 0; i < HBFS_MAX_FILES; i++) {
         file_t *f = &fs.files[i];
         hbfs_entry_t *e = &hbfs_table[i];
@@ -392,7 +415,7 @@ typedef struct {
 /* ext2/ext4 目录扫描：一次遍历完成，不再对每个名字调用 lookup（那是 O(n²)）。 */
 static int ext2_scan_cb(void *ctx, const char *name, uint32_t ftype, uint32_t ino) {
     ext2_walk_t *w = (ext2_walk_t *)ctx;
-    if (name[0] == '.') return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
     if (fs.file_count >= MAX_FILES) {
         /* 表满。**必须出声**：以前这里静默 return 1，症状是全盘扫到一半
          * 就停，后面的路径在 VFS 里根本不存在，表现为"某个目录只剩第一个
@@ -472,6 +495,7 @@ static int ext2_scan_cb(void *ctx, const char *name, uint32_t ftype, uint32_t in
 static void ext2_rebuild_files(void) {
     fs.file_count = 0;
     fs_high_water = 0;
+    fs_name_index_valid = 0;
     ext2_inode_t root;
     if (ext2_read_inode(&ext2_fs, EXT2_ROOT_INO, &root) < 0) return;
     ext2_walk_t walk = { "", 0 };
@@ -685,6 +709,7 @@ static void fat32_rebuild_dir(uint32_t dir_cluster, const char *prefix) {
 static void fat32_rebuild_files(void) {
     fs.file_count = 0;
     fs_high_water = 0;
+    fs_name_index_valid = 0;
     fat32_rebuild_dir(fat32_fs.bpb.root_cluster, "");
 }
 
@@ -872,6 +897,7 @@ static int exfat_emit(void *ctx, const exfat_dirent_t *e) {
 static void exfat_rebuild_files(void) {
     fs.file_count = 0;
     fs_high_water = 0;
+    fs_name_index_valid = 0;
     exfat_walk_t root = { "", 0 };
     (void)exfat_iter_dir(&exfat_fs, exfat_fs.root_cluster, exfat_emit, &root);
 }
@@ -2018,14 +2044,36 @@ void fs_list(void) {
 file_t *fs_find_file(const char *name) {
     char norm[MAX_FILENAME];
     if (!normalize_path(name, norm)) return NULL;
-    /* 上界必须是 fs_high_water 而不是 fs.file_count：后者是"用过的槽数"，
-     * 而 fs_create_file/fs_mkdir 是在 [0, MAX_FILES) 里找第一个空槽，
-     * 删掉中间的文件后新条目可能落在 file_count 之外 —— 用 file_count
-     * 当上界会让刚建好的文件"查不到"（早先那次 files=0 的假象同源）。 */
-    for (uint32_t i = 0; i < fs_high_water; i++) {
-        if (fs.files[i].used && strcmp(fs.files[i].name, norm) == 0)
-            return &fs.files[i];
+    vfs_fs_lock();
+    if (!fs_name_index_valid || fs_name_index_count != fs.file_count ||
+        fs_name_index_water != fs_high_water) {
+        memset(fs_name_index, 0, sizeof(fs_name_index));
+        for (uint32_t i = 0; i < fs_high_water; i++) {
+            if (!fs.files[i].used) continue;
+            uint32_t hash = 2166136261u;
+            for (const unsigned char *p = (const unsigned char *)fs.files[i].name; *p; p++)
+                hash = (hash ^ *p) * 16777619u;
+            uint32_t bucket = hash & (FS_NAME_BUCKETS - 1);
+            while (fs_name_index[bucket]) bucket = (bucket + 1) & (FS_NAME_BUCKETS - 1);
+            fs_name_index[bucket] = i + 1;
+        }
+        fs_name_index_count = fs.file_count;
+        fs_name_index_water = fs_high_water;
+        fs_name_index_valid = 1;
     }
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)norm; *p; p++)
+        hash = (hash ^ *p) * 16777619u;
+    uint32_t bucket = hash & (FS_NAME_BUCKETS - 1);
+    while (fs_name_index[bucket]) {
+        file_t *file = &fs.files[fs_name_index[bucket] - 1];
+        if (file->used && strcmp(file->name, norm) == 0) {
+            vfs_fs_unlock();
+            return file;
+        }
+        bucket = (bucket + 1) & (FS_NAME_BUCKETS - 1);
+    }
+    vfs_fs_unlock();
     return NULL;
 }
 
@@ -2118,9 +2166,15 @@ static file_t *fs_create_file_nolock(const char *name) {
     if (fs_backend == FS_BACKEND_EXT2) {
         char basename[MAX_FILENAME];
         uint32_t parent = ext2_resolve_parent(norm, basename);
-        if (!parent) return NULL;
+        if (!parent) {
+            fs_runtime_create_diag(norm, "resolve-parent", -ENOENT);
+            return NULL;
+        }
         int ino = ext2_create_file(&ext2_fs, parent, basename, 1);
-        if (ino < 0) return NULL;
+        if (ino < 0) {
+            fs_runtime_create_diag(norm, "ext2-create", ino);
+            return NULL;
+        }
         file_t *f = fs_claim_slot(0);
         if (f) {
             strcpy(f->name, norm);
@@ -2142,6 +2196,7 @@ static file_t *fs_create_file_nolock(const char *name) {
             fs.file_count++;
             return f;
         }
+        fs_runtime_create_diag(norm, "file-table", -ENOSPC);
         return NULL;
     }
 
@@ -2428,6 +2483,7 @@ static int fs_rename_file_nolock(const char *old_name, const char *new_name) {
 
     file_t *f = fs_find_file(old_norm);
     if (!f) return fs_fail("源文件不存在");
+    fs_name_index_valid = 0;
 
     if (fs_backend == FS_BACKEND_EXT2) {
         /* ext2 支持真正的 rename：改目录项即可，不必 copy+delete

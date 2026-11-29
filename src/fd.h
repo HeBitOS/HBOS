@@ -119,7 +119,7 @@ static inline int fd_accmode_normalize(int flags) {
  * Chromium 子进程会 F_DUPFD_CLOEXEC(fd, 512) 想要一个高位 fd —— 那个 512
  * 只是"希望不小于"的偏好，不是容量要求。解法是在 fcntl 里回退到任意可用
  * fd（见 src/syscall.c 的 case 1030），而不是把表撑大。 */
-#define POSIX_MAX_FDS 256
+#define POSIX_MAX_FDS 1024
 
 #define FD_FILE    1
 #define FD_SOCKET  2
@@ -131,6 +131,9 @@ static inline int fd_accmode_normalize(int flags) {
 #define FD_INOTIFY 8
 #define FD_TIMER   9
 #define FD_SIGNALFD 10
+#define FD_UDP     11
+#define FD_PIDFD   12
+#define FD_NETLINK 13
 
 #define PIPE_BUF_SIZE 4096
 
@@ -139,7 +142,10 @@ typedef struct {
     uint32_t read_pos;
     uint32_t write_pos;
     uint32_t count;
+    uint32_t in_seq;
+    uint32_t out_seq;
     int ref_count;
+    int write_refs;
 } pipe_t;
 
 /* 这个 fd 条目"最后是怎么来的"。它随条目一起被 dup2/F_DUPFD/fork 复制，

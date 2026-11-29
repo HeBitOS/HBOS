@@ -6,8 +6,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef THREADS
 #define THREADS 4
+#endif
+#ifndef ITERATIONS
 #define ITERATIONS 256
+#endif
+#ifndef PTHREAD_TEST_LABEL
+#define PTHREAD_TEST_LABEL "LINUX_MUSL_PTHREAD"
+#endif
 
 static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t phase_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -115,7 +122,7 @@ int main(void) {
     if (pthread_mutex_unlock(&phase_lock) != 0) return 14;
     if (timed_result != ETIMEDOUT) return 15;
 
-    static const char pass[] = "LINUX_MUSL_PTHREAD: PASS\n";
+    static const char pass[] = PTHREAD_TEST_LABEL ": PASS\n";
     if (counter != THREADS * ITERATIONS || worker_failures != 0 ||
         thread_local_value != 17 || once_calls != 1 ||
         ready_workers != THREADS || shared_state != 0x4850)

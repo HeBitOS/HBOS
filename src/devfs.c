@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "devfs.h"
+#include "ac97.h"
 #include "tty.h"
 #include "core/task.h"
 #include "core/pmm.h"
@@ -22,6 +23,7 @@
 #include "core/heap.h"
 #include "string.h"
 #include "unistd.h"
+#include "errno.h"
 #include "shell/shell.h"
 #include "graphics/fbdev.h"
 #include "graphics/drm/evdev.h"
@@ -357,6 +359,16 @@ static int devfs_null_read(vfs_node_t *node, uint32_t offset, void *b, uint32_t 
     return 0;
 }
 
+static int devfs_pcm_write(vfs_node_t *node, uint32_t offset,
+                            const void *data, uint32_t count) {
+    (void)node;
+    (void)offset;
+    int written = ac97_stream_write(data, count);
+    return written < 0 ? -EIO : written;
+}
+
+static const vfs_ops_t devfs_pcm_ops = { .write = devfs_pcm_write };
+
 static int devfs_null_write(vfs_node_t *node, uint32_t offset, const void *b, uint32_t count) {
     (void)node; (void)offset; (void)b;
     return (int)count;
@@ -370,12 +382,23 @@ static int devfs_zero_read(vfs_node_t *node, uint32_t offset, void *b, uint32_t 
 
 static int devfs_console_read(vfs_node_t *node, uint32_t offset, void *b, uint32_t count) {
     (void)node; (void)offset;
+    extern void console_putchar(char c);
+    extern void console_puts(const char *s);
     char *buf = (char *)b;
     int i = 0;
     while (i < (int)count) {
         int key = kb_get_key();
         if (key < 0 || key > 0xff) continue;
+        if (key == '\r') key = '\n';
+        if (key == '\b' || key == 0x7F) {
+            if (i > 0) {
+                i--;
+                console_puts("\b \b");
+            }
+            continue;
+        }
         buf[i++] = (char)key;
+        console_putchar((char)key);
         if (key == '\n') break;
     }
     return i;
@@ -386,6 +409,24 @@ static int devfs_console_write(vfs_node_t *node, uint32_t offset, const void *b,
     extern void console_write(const char *, int);
     console_write((const char *)b, (int)count);
     return (int)count;
+}
+
+static int devfs_console_ioctl(vfs_node_t *node, uint32_t cmd, void *arg) {
+    (void)node;
+    if (cmd == 0x5413U /* TIOCGWINSZ */) {
+        if (!arg) return -14;
+        extern void console_get_size(uint64_t *cols, uint64_t *rows);
+        uint64_t cols = 80, rows = 25;
+        console_get_size(&cols, &rows);
+        uint16_t *ws = (uint16_t *)arg;
+        ws[0] = (uint16_t)(rows ? rows : 25);
+        ws[1] = (uint16_t)(cols ? cols : 80);
+        ws[2] = 0;
+        ws[3] = 0;
+        return 0;
+    }
+    extern int tty_ioctl(int n, uint32_t cmd, void *arg);
+    return tty_ioctl(0, cmd, arg);
 }
 
 static int devfs_proc_read(vfs_node_t *node, uint32_t offset, void *b, uint32_t count) {
@@ -419,7 +460,12 @@ static const vfs_ops_t devfs_zero_ops = {
 static const vfs_ops_t devfs_console_ops = {
     .read = devfs_console_read,
     .write = devfs_console_write,
+    .ioctl = devfs_console_ioctl,
 };
+
+int devfs_is_console_node(const vfs_node_t *node) {
+    return node && node->ops == &devfs_console_ops;
+}
 
 static const vfs_ops_t devfs_proc_ops = {
     .read = devfs_proc_read,
@@ -690,6 +736,13 @@ void devfs_init(void) {
     for (uint32_t i = 0; i < sizeof(sysfs_files) / sizeof(sysfs_files[0]); i++)
         devfs_register_sysfs_file(sysfs_files[i].path,
                                   sysfs_files[i].content);
+    vfs_node_t *pcm = devfs_alloc_node();
+    if (pcm) {
+        set_name(pcm, "/dev/hbos-pcm");
+        pcm->type = VFS_NODE_CHARDEV;
+        pcm->mode = S_IFCHR | 0666;
+        pcm->ops = &devfs_pcm_ops;
+    }
     fbdev_init();
 
     devfs_register_sysfs_dir("/dev/input");

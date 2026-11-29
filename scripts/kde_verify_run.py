@@ -51,8 +51,9 @@ class Monitor:
     def __init__(self, path, wait=120.0):
         deadline = time.time() + wait
         while True:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(min(1.0, max(0.1, deadline - time.time())))
             try:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 s.connect(path)
                 time.sleep(0.3)
                 s.setblocking(False)
@@ -64,6 +65,7 @@ class Monitor:
                 self.s = s
                 return
             except OSError:
+                s.close()
                 if time.time() > deadline:
                     raise SystemExit("monitor connect failed: " + path)
                 time.sleep(0.1)
@@ -244,7 +246,9 @@ def diff_pngs(a, b):
         "comparable": True,
         "mean_absdiff": round(acc / n / 3.0, 3),
         "changed_pct": round(100.0 * changed / n, 3),
-        "responded": changed / n >= 0.002 or acc / n / 3.0 >= 0.5,
+        # Text entered in a terminal changes only a small fraction of the
+        # full desktop; keep the threshold below a short command's glyph area.
+        "responded": changed / n >= 0.0001 or acc / n / 3.0 >= 0.02,
     }
 
 
@@ -522,7 +526,7 @@ def main(argv=None):
         return 40
 
     qemu = ["qemu-system-x86_64", "-m", args.mem, "-smp", str(args.smp),
-            "-display", "none", "-no-reboot",
+            "-display", "none", "-no-reboot", "-snapshot",
             "-monitor", f"unix:{mon_path},server,nowait",
             "-serial", f"file:{serial_path}",
             "-cdrom", iso, "-boot", "d"]
@@ -534,7 +538,9 @@ def main(argv=None):
         qemu += ["-net", "none"]
     else:
         qemu += ["-netdev", "user,id=hbosnet",
-                 "-device", "virtio-net-pci,netdev=hbosnet,disable-modern=on"]
+                 # HBOS currently implements the Intel e1000 guest driver;
+                 # virtio-net makes the VM boot but leaves DNS/HTTP offline.
+                 "-device", "e1000,netdev=hbosnet"]
     if not args.no_image:
         qemu += ["-device", "ich9-ahci,id=ahci",
                  "-drive", f"id=disk0,file={img},format=raw,if=none",
@@ -547,22 +553,19 @@ def main(argv=None):
     proc = None
     stop = threading.Event()
     tail = None
+    mon = None
     exit_code = 30
     shots = []
     key_result = None
 
     def cleanup():
-        nonlocal proc
-        names = ["quit", "q"]
+        nonlocal proc, mon
         if proc is not None and proc.poll() is None:
             try:
-                m = Monitor(mon_path, wait=2)
-                for n in names:
-                    try:
-                        m.cmd(n, settle=0.2)
-                    except Exception:
-                        pass
-                m.s.close()
+                if mon is not None:
+                    mon.cmd("quit", settle=0.2)
+                    mon.s.close()
+                    mon = None
             except Exception:
                 pass
             try:
@@ -656,7 +659,10 @@ def main(argv=None):
                 # wl_keyboard focus target, without which sendkey is a no-op.
                 if args.click_first:
                     for _ in range(4):
-                        mon.cmd("mouse_move 60 40", settle=0.05)
+                        # QEMU HMP mouse_move is relative. The pointer starts
+                        # near screen center; four steps move it into the
+                        # visible Konsole text area in the delivery layout.
+                        mon.cmd("mouse_move -156 -40", settle=0.05)
                     mon.cmd("mouse_button 1", settle=0.05)
                     mon.cmd("mouse_button 0", settle=0.4)
                     time.sleep(0.5)

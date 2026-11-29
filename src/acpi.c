@@ -96,6 +96,7 @@ static acpi_madt_info_t g_madt;
 #define MADT_TYPE_IOAPIC 1
 #define MADT_TYPE_ISO    2
 #define MADT_TYPE_NMI    4
+#define MADT_TYPE_X2APIC 9
 
 typedef struct {
     uint8_t type;
@@ -118,6 +119,15 @@ typedef struct {
     uint32_t ioapic_addr;
     uint32_t gsi_base;
 } __attribute__((packed)) madt_ioapic_t;
+
+typedef struct {
+    uint8_t  type;
+    uint8_t  length;
+    uint16_t reserved;
+    uint32_t x2apic_id;
+    uint32_t flags;
+    uint32_t acpi_uid;
+} __attribute__((packed)) madt_x2apic_t;
 
 /** 向 I/O 端口写入 16 位值 */
 static inline void outw(uint16_t port, uint16_t val) {
@@ -315,6 +325,24 @@ static void acpi_parse_madt(sdt_header_t *madt_hdr) {
                 g_madt.cpus[g_madt.cpu_count].apic_id = lapic->apic_id;
                 g_madt.cpus[g_madt.cpu_count].flags  = lapic->flags;
                 g_madt.cpu_count++;
+            }
+        } else if (type == MADT_TYPE_X2APIC && len >= 16) {
+            madt_x2apic_t *x2 = (madt_x2apic_t *)(base + offset);
+            if (((x2->flags & 1U) || (x2->flags & 2U)) &&
+                g_madt.cpu_count < ACPI_MAX_CPUS) {
+                int dup = 0;
+                for (int k = 0; k < g_madt.cpu_count; k++) {
+                    if (g_madt.cpus[k].apic_id == x2->x2apic_id) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    g_madt.cpus[g_madt.cpu_count].acpi_id = (uint8_t)x2->acpi_uid;
+                    g_madt.cpus[g_madt.cpu_count].apic_id = x2->x2apic_id;
+                    g_madt.cpus[g_madt.cpu_count].flags   = x2->flags;
+                    g_madt.cpu_count++;
+                }
             }
         } else if (type == MADT_TYPE_IOAPIC && len >= 12) {
             madt_ioapic_t *ioapic = (madt_ioapic_t *)(base + offset);

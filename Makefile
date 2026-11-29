@@ -52,10 +52,18 @@ HBOS_VER_PRE   ?= 4
 HIVE_GUI_REV   ?= 4
 
 # 派生的各种格式
+HBOS_VER_TAG_SUFFIX ?= release-deving
+ifeq ($(HBOS_VER_PRE),0)
+HBOS_VERSION     = v$(HBOS_VER_MAJOR).$(HBOS_VER_MINOR)-beta$(HBOS_VER_BETA)-$(HBOS_VER_TAG_SUFFIX)
+HBOS_VERSION_REL = $(HBOS_VER_MAJOR).$(HBOS_VER_MINOR)-beta$(HBOS_VER_BETA)-$(HBOS_VER_TAG_SUFFIX)
+HBOS_VERSION_STR = $(HBOS_VER_MAJOR).$(HBOS_VER_MINOR) beta$(HBOS_VER_BETA) $(HBOS_VER_TAG_SUFFIX)
+HIVE_VERSION_REL = $(HBOS_VER_MAJOR).$(HBOS_VER_MINOR)-beta$(HBOS_VER_BETA)-$(HBOS_VER_TAG_SUFFIX)
+else
 HBOS_VERSION     = v$(HBOS_VER_MAJOR).$(HBOS_VER_MINOR)-beta$(HBOS_VER_BETA)-pre$(HBOS_VER_PRE)-gui.$(HIVE_GUI_REV)
 HBOS_VERSION_REL = $(HBOS_VER_MAJOR).$(HBOS_VER_MINOR)-beta$(HBOS_VER_BETA)-pre$(HBOS_VER_PRE)-gui.$(HIVE_GUI_REV)
 HBOS_VERSION_STR = $(HBOS_VER_MAJOR).$(HBOS_VER_MINOR) beta$(HBOS_VER_BETA) pre$(HBOS_VER_PRE) gui$(HIVE_GUI_REV)
 HIVE_VERSION_REL = $(HBOS_VER_MAJOR).$(HBOS_VER_MINOR)-beta$(HBOS_VER_BETA)-pre$(HBOS_VER_PRE)-gui.$(HIVE_GUI_REV)
+endif
 HIVE_VERSION_TAG = HIVE $(HIVE_VERSION_REL)
 
 # 默认目标仍为 all（下面的 version.h 规则在前，避免它抢占默认目标）
@@ -143,6 +151,7 @@ $(BUILD_DIR)/gui/apps/app_settings.o: $(SRC_DIR)/version.h
 KERNEL_BIOS = $(BUILD_DIR)/hbos-bios.bin
 ISO_BIOS = $(BUILD_DIR)/hbos-bios.iso
 ISO_UEFI = $(BUILD_DIR)/hbos-uefi.iso
+ISO_HYBRID = $(BUILD_DIR)/hbos-hybrid.iso
 UEFI_IMG = $(BUILD_DIR)/hbos_uefi.img
 DISK_IMG = $(BUILD_DIR)/hbos_disk.img
 INSTALL_IMG = $(BUILD_DIR)/hbos_installed.img
@@ -240,6 +249,7 @@ endif
 
 C_SRCS = \
 	$(SRC_DIR)/kernel.c \
+	$(SRC_DIR)/module.c \
 	$(SRC_DIR)/selftest.c \
 	$(SRC_DIR)/acpi.c \
 	$(SRC_DIR)/syscall.c \
@@ -249,7 +259,9 @@ C_SRCS = \
 	$(SRC_DIR)/rtc.c \
 	$(SRC_DIR)/ipc.c \
 	$(SRC_DIR)/pci.c \
-	$(SRC_DIR)/net.c \
+	$(SRC_DIR)/net/net.c \
+	$(SRC_DIR)/net/linux_stack.c \
+	$(SRC_DIR)/net/linux_stack_module.c \
 	$(SRC_DIR)/net_virtio.c \
 	$(SRC_DIR)/net/nic_r8169.c \
 	$(SRC_DIR)/tls.c \
@@ -448,7 +460,7 @@ HAX_OBJS     = $(BUILD_DIR)/hax_manifest.o $(BUILD_DIR)/user/hax_blob.o
 
 ALL_OBJS = $(C_OBJS) $(ASM_OBJS) $(HAX_OBJS) $(SECURE_NET_OBJS)
 
-.PHONY: all clean run run-kde kde-accept vm mouse-test test-all run-bios run-iso run-bios-nodisk run-bios-disk run-bios-ahci install-img vmware-bios vmware-uefi vbox-bios vbox-uefi release smoke bench-boot xhci-smoke chromium-baseline browser-test crypto-test ext2-diff hbfs-batch-test inflate-bench ui-test hive-test hive-sync linux-compat-lib nogui nogui-bios nogui-uefi nogui-smoke fat32-smoke tcp-bulk-test run-nogui run-nogui-bios run-nogui-uefi core-only run-hdd run-hdd-bios run-hdd-uefi iso bios-iso uefi uefi-iso uefi-img disk-img run-uefi run-iso-uefi run-uefi-nodisk run-uefi-headless run-uefi-disk run-uefi-ahci run-uefi-img limine-uefi help font user-progs user-progs-clean linux-compat-smoke deps test
+.PHONY: all clean run run-kde kde-image kde-img kde-img-check kde-accept vm mouse-test test-all run-bios run-iso run-bios-nodisk run-bios-disk run-bios-ahci install-img vmware-bios vmware-uefi vbox-bios vbox-uefi release smoke bench-boot xhci-smoke chromium-baseline browser-test crypto-test ext2-diff hbfs-batch-test inflate-bench ui-test hive-test hive-sync linux-compat-lib nogui nogui-bios nogui-uefi nogui-smoke fat32-smoke tcp-bulk-test run-nogui run-nogui-bios run-nogui-uefi core-only run-hdd run-hdd-bios run-hdd-uefi iso bios-iso uefi uefi-iso hybrid-iso uefi-img disk-img run-uefi run-iso-uefi run-uefi-nodisk run-uefi-headless run-uefi-disk run-uefi-ahci run-uefi-img limine-uefi help font user-progs user-progs-clean linux-compat-smoke deps test
 
 # 全新 clone 的第一站：递归拉子模块（含 mbedtls 嵌套）+ 检查宿主机工具。
 # 幂等，不发 sudo、不装包，缺包时只打印安装命令。
@@ -716,11 +728,35 @@ $(ISO_UEFI): $(KERNEL_BIOS) $(LIMINE_EFI) $(UEFI_CD_IMG) $(LIMINE_CONF) $(FILES_
 	@echo "✓ UEFI ISO: $@"
 	@echo "✓ Versioned UEFI ISO: $(BUILD_DIR)/hbos-uefi-$(HBOS_VERSION)_$(shell date +%Y%m%d).iso"
 
-iso: $(ISO_BIOS) $(ISO_UEFI)
+$(ISO_HYBRID): $(KERNEL_BIOS) $(LIMINE_EFI) $(UEFI_CD_IMG) $(LIMINE_CONF) limine-bin/bin/limine-bios.sys limine-bin/bin/limine-bios-cd.bin limine-bin/bin/limine $(FILES_PAYLOAD_STAMP)
+	@rm -rf $(BUILD_DIR)/isodir-hybrid
+	@mkdir -p $(BUILD_DIR)/isodir-hybrid/EFI/BOOT $(BUILD_DIR)/isodir-hybrid/boot
+	@cp $(KERNEL_BIOS) $(BUILD_DIR)/isodir-hybrid/boot/hbos.bin
+	@cp $(LIMINE_CONF) $(BUILD_DIR)/isodir-hybrid/limine.conf
+	@cp limine-bin/bin/limine-bios.sys $(BUILD_DIR)/isodir-hybrid/boot/limine-bios.sys
+	@cp limine-bin/bin/limine-bios-cd.bin $(BUILD_DIR)/isodir-hybrid/boot/limine-bios-cd.bin
+	@cp $(UEFI_CD_IMG) $(BUILD_DIR)/isodir-hybrid/boot/uefi-cd.img
+	@cp $(LIMINE_EFI) $(BUILD_DIR)/isodir-hybrid/EFI/BOOT/BOOTX64.EFI
+	@if [ -n "$(FILES_PAYLOAD)" ]; then \
+	    cp -a $(FILES_DIR) $(BUILD_DIR)/isodir-hybrid/files; \
+	 fi
+	@xorriso -as mkisofs -R -r -J -V HBOS_HYBRID \
+		-b boot/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
+		-eltorito-alt-boot -e boot/uefi-cd.img -no-emul-boot \
+		-efi-boot-part --efi-boot-image --protective-msdos-label \
+		-o $@ $(BUILD_DIR)/isodir-hybrid >/dev/null 2>&1
+	@./limine-bin/bin/limine bios-install $@ >/dev/null 2>&1
+	@cp $@ "$(BUILD_DIR)/hbos-hybrid-$(HBOS_VERSION)_$(shell date +%Y%m%d).iso"
+	@echo "✓ Hybrid BIOS+UEFI ISO: $@"
+	@echo "✓ Versioned Hybrid ISO: $(BUILD_DIR)/hbos-hybrid-$(HBOS_VERSION)_$(shell date +%Y%m%d).iso"
+
+iso: $(ISO_BIOS) $(ISO_UEFI) $(ISO_HYBRID)
 
 bios-iso: $(ISO_BIOS)
 
 uefi-iso: $(ISO_UEFI)
+
+hybrid-iso: $(ISO_HYBRID)
 
 # ── 应用安装 / 镜像读写（宿主机侧） ─────────────────────────────
 # make install-app APP_DEB=./x.deb      把 deb 装进镜像并开 QEMU 看效果
@@ -1248,7 +1284,15 @@ run-bios-ahci: $(ISO_BIOS) $(DISK_IMG)
 		-cdrom $(ISO_BIOS) -boot d \
 		-serial stdio -vga std -monitor none
 
+KDE_ROOTFS ?= $(BUILD_DIR)/tmp/kwin_root
 KDE_IMG ?= $(BUILD_DIR)/hbos-kde-chromium.img
+# 镜像由 rootfs 树 + 打包脚本共同决定。
+KDE_IMG_DEPS := scripts/mk_kde_image.sh \
+                $(wildcard scripts/kde-rootfs/etc/hbos-autostart) \
+                $(wildcard scripts/kde-rootfs/usr/bin/*) \
+                scripts/kde-rootfs/etc/xdg/kwinrulesrc \
+                scripts/kde-rootfs/usr/share/plasma/look-and-feel/org.kde.breeze.desktop/contents/layouts/org.kde.plasma.desktop-layout.js \
+                tests/linux_loopback.c
 # 4096M 不够：实测 plasmashell 在 KDE+Chromium 并存时会
 #   [MMAP] fail err=12 (ENOMEM) 映射 libxml2.so.2 失败 -> kickoff 加载失败 -> SIGSEGV
 # 6144M 下 mmap_fail=0 / segv=0 / "Did not find a valid screen" 也消失。
@@ -1256,14 +1300,35 @@ KDE_MEM ?= 6144M
 # 显示后端：gtk = 真窗口，人可以看画面并移动鼠标（推荐给人用）；
 # none = 无窗口，只给自动化验证用（screendump 仍可取帧）。
 KDE_DISPLAY ?= gtk
-# 核心数：暂时默认 1（2 核在进程退出路径会死锁，见 docs/kde-chromium.md §13）。
-# SMP 调试时可用 make run-kde KDE_SMP=2 复现。
-KDE_SMP ?= 1
-run-kde: $(ISO_BIOS)
-	@if [ ! -f "$(KDE_IMG)" ]; then \
-		echo "错误: 未找到 $(KDE_IMG)，请先生成 KDE + Chromium 磁盘镜像"; \
+# KDE 交付默认按 4 核启动（支持 1~8 核），单核/双核仍可显式传 KDE_SMP=1 或 KDE_SMP=2。
+KDE_SMP ?= 4
+
+# 打 KDE + Chromium 磁盘镜像（`make run-kde` 的第一个前提）。
+# 只在镜像缺失、打包脚本/依赖 deb 变新、或 rootfs 里有比镜像更新的文件时才重打；
+# rootfs 是 2 GiB 级目录树，无条件重打会让每次 run-kde 多等一分钟。
+# 依赖 kde-img-check 是为了让 make 每次都进配方做一次廉价的"rootfs 是否更新"
+# 判断 —— 纯文件依赖表达不了"目录内容比镜像新"，目录 mtime 只在增删时变。
+kde-image kde-img: $(KDE_IMG)
+
+kde-img-check:
+	@:
+
+$(KDE_IMG): $(KDE_IMG_DEPS) kde-img-check
+	@if [ ! -d "$(KDE_ROOTFS)" ]; then \
+		echo "错误: 缺少 KDE rootfs 目录 $(KDE_ROOTFS)"; \
+		echo "      需要先准备 KDE + Chromium 用户态树（deb 解包后的 /usr 等）。"; \
 		exit 1; \
 	fi
+	@if [ -f "$@" ] && [ -z "$(filter-out kde-img-check,$?)" ] && \
+	    [ -z "$$(find $(KDE_ROOTFS) -newer $@ -print -quit 2>/dev/null)" ]; then \
+		echo "KDE 镜像已是最新: $@"; \
+	else \
+		echo ">>> 构建 KDE + Chromium 磁盘镜像 $(KDE_IMG)（rootfs $(KDE_ROOTFS)）"; \
+		TMPDIR=$(CURDIR)/$(BUILD_DIR)/tmp \
+			bash scripts/mk_kde_image.sh $(KDE_ROOTFS) $@ || exit 1; \
+	fi
+
+run-kde: $(ISO_BIOS) $(KDE_IMG)
 	@# 用 fuser 精确查镜像写锁持有者，不要用 pgrep -f（会匹配到 make 自己）。
 	@if command -v fuser >/dev/null 2>&1 && fuser "$(KDE_IMG)" >/dev/null 2>&1; then \
 		echo "错误: 已有进程占用 $(KDE_IMG)（可能是另一个 QEMU）"; \
@@ -1279,8 +1344,10 @@ run-kde: $(ISO_BIOS)
 	@#   - 文件（build/tmp/monitor/serial.log）：给监控面板读写干净的纯文本
 	@# 用 tee 分流；QEMU 放后台 + wait，避免退出信号被管道吃掉。
 	@rm -f $(BUILD_DIR)/tmp/monitor/serial.log
-	@$(QEMU_ENV) $(QEMU) -m $(KDE_MEM) -smp 1 -enable-kvm -cpu host \
+	@$(QEMU_ENV) $(QEMU) -m $(KDE_MEM) -smp $(KDE_SMP) -enable-kvm -cpu host \
+		-audiodev pa,id=hbos-audio \
 		-device ich9-ahci,id=ahci \
+		-device AC97,audiodev=hbos-audio \
 		-drive id=disk0,file=$(KDE_IMG),format=raw,if=none \
 		-device ide-hd,drive=disk0,bus=ahci.0 \
 		-netdev user,id=hbosnet -device e1000,netdev=hbosnet \
@@ -2146,3 +2213,9 @@ clean:
 -include $(C_OBJS:.o=.d)
 # 多结构 HAX 应用的依赖文件（单文件在 build/app/*.d，多文件/库在子目录）
 -include $(wildcard $(BUILD_DIR)/app/*.d) $(wildcard $(BUILD_DIR)/app/*/*.d)
+
+.PHONY: fs-lookup-test
+fs-lookup-test: | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc \
+		tests/host/test_fs_lookup.c -Wl,--gc-sections -o $(BUILD_DIR)/test_fs_lookup
+	$(BUILD_DIR)/test_fs_lookup

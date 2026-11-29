@@ -1088,7 +1088,7 @@ int task_create_ring3_as(const char *name, uint64_t user_entry, uint64_t user_st
 /* 见 src/core/task.h:332 */
 int task_create_ring3_full(const char *name, uint64_t user_entry, uint64_t user_stack, uint64_t user_argc, uint64_t user_argv, uint64_t pml4_phys);
 /* * HBOS 的 exec 是"建新任务 + 老任务退出"，没有这一步新进程会丢掉全部 fd。  ── 见 src/core/task.h:341 */
-void task_exec_inherit(int new_id);
+int task_exec_inherit(int new_id);
 /* Cooperative yield — switch to next ready task  ── 见 src/core/task.h:344 */
 void task_yield(void);
 /* Terminate the current task  ── 见 src/core/task.h:347 */

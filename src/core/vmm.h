@@ -97,18 +97,22 @@ void vmm_init(uint64_t p4_phys);
 // Map a virtual page to a physical page with given flags
 // Returns 0 on success, -1 on failure (e.g. OOM)
 int vmm_map_page(uint64_t virt_addr, uint64_t phys_addr, uint64_t flags);
+int vmm_map_huge_2mb(uint64_t virt_addr, uint64_t phys_addr, uint64_t flags);
+bool vmm_pde_present(uint64_t virt_2mb_aligned);
 
 // Unmap a virtual page
 void vmm_unmap_page(uint64_t virt_addr);
 
 // Unmap a page and return its physical frame when the PTE owns it.
 void vmm_release_page(uint64_t virt_addr);
+size_t vmm_release_range(uint64_t virt_addr, size_t pages);
 
 // Get physical address mapped at a virtual address, or 0 if not mapped
 uint64_t vmm_get_phys(uint64_t virt_addr);
 
 /** Update W/U/NX permissions on one existing 4 KiB mapping. */
 int vmm_protect_page(uint64_t virt_addr, uint64_t flags);
+void vmm_protect_range(uint64_t virt_addr, uint64_t length, uint64_t flags);
 
 /** Resolve a writable user COW fault.  Returns 1 if handled, 0 if not COW. */
 int vmm_handle_cow_fault(uint64_t virt_addr);

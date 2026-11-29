@@ -2,7 +2,7 @@
 ; HBOS Context Switch — assembly primitive
 ; ============================================================
 ; void task_switch(uint64_t *prev_rsp, uint64_t *next_rsp,
-;                   void *prev_fpu, void *next_fpu);
+;                   void *prev_fpu, void *next_fpu, uint32_t *prev_on_cpu);
 ;   rdi = address of current task's rsp field (save here)
 ;   rsi = address of next task's rsp field (restore from here)
 ;   rdx = current task's 512-byte FXSAVE area (16-byte aligned)
@@ -26,6 +26,7 @@ global task_debug_trace_resume
 extern task_exit
 extern smp_sched_unlock
 extern task_debug_report_resume
+extern g_cpu_xsave_mask
 
 section .text
 bits 64
@@ -37,10 +38,17 @@ task_debug_trace_resume: dd 0
 section .text
 
 task_switch:
-    ; rdx/rcx (prev_fpu/next_fpu) don't survive the stack juggling below
-    ; unscathed in spirit, but they're never touched by push/pop/mov here,
-    ; so it's safe to use them directly before and after the RSP swap.
-    fxsave [rdx]         ; Save current task's x87/MMX/SSE state
+    ; Save current task's x87/SSE/AVX/AVX-512 state
+    mov r9, rdx          ; r9 = prev_fpu (xsave64 clobbers eax/edx)
+    mov eax, [rel g_cpu_xsave_mask]
+    test eax, eax
+    jz .save_fx
+    xor edx, edx
+    xsave64 [r9]
+    jmp .save_done
+.save_fx:
+    fxsave [r9]
+.save_done:
 
     ; Save callee-saved registers + RFLAGS onto current task's stack
     pushfq              ; Save RFLAGS (IF state)
@@ -57,6 +65,13 @@ task_switch:
     ; Load next task's RSP from *next_rsp (rsi points to &next->rsp)
     mov rsp, [rsi]
 
+    ; Publish the saved context only after abandoning the old stack.
+    ; Until this release, another CPU must neither run nor reuse prev.
+    test r8, r8
+    jz .no_prev_owner
+    mov dword [r8], 0
+.no_prev_owner:
+
     ; Restore callee-saved registers + RFLAGS of next task
     pop r15
     pop r14
@@ -66,7 +81,15 @@ task_switch:
     pop rbp
     popfq               ; Restore RFLAGS (restores IF)
 
-    fxrstor [rcx]        ; Restore next task's x87/MMX/SSE state
+    ; Restore next task's x87/SSE/AVX/AVX-512 state
+    mov eax, [rel g_cpu_xsave_mask]
+    test eax, eax
+    jz .rest_fx
+    xor edx, edx
+    xrstor64 [rcx]
+    ret
+.rest_fx:
+    fxrstor [rcx]
 
     ; Return to where next task yielded (return address on its stack)
     ret
@@ -118,9 +141,10 @@ task_enter_ring3:
     ; Keep FS/GS selectors untouched.  Long-mode TLS uses FS.base from
     ; IA32_FS_BASE, which task_switch_tls restored for this task.
 
-    ; _start(argc, argv)
+    ; _start(argc, argv), with RDX=0 (no kernel-supplied rtld_fini per SysV ABI)
     mov rdi, [rax+16]
     mov rsi, [rax+24]
+    xor edx, edx
 
     iretq                ; Enter ring3!
 

@@ -14,6 +14,7 @@
 
 #include "ac97.h"
 #include "pci.h"
+#include "graphics/graphics.h"
 #include "core/heap.h"
 #include "core/io.h"
 #include "core/vmm.h"
@@ -56,6 +57,8 @@ static uint16_t g_nam_base = 0;
 static uint16_t g_nabm_base = 0;
 static ac97_bdl_entry_t *g_bdl = 0;
 static uint64_t g_bdl_phys = 0;
+static int g_ring_active = 0;
+static uint8_t g_ring_write_idx = 0;
 
 /* PCI BAR 是 I/O 空间时 bit0=1，端口地址在 bit2 起（bit1 保留为 0） */
 static uint16_t io_bar_port(uint32_t bar) {
@@ -122,6 +125,17 @@ int ac97_play_pcm16(const int16_t *samples, uint32_t frame_count, int channels) 
     uint64_t max_total = (uint64_t)AC97_BDL_ENTRIES * AC97_MAX_SAMPLES_PER_ENTRY;
     if (total_samples > max_total) return -1; /* 太长，一次播放不下（约 44 秒立体声） */
 
+    /* Every submission starts at descriptor zero. Reusing halted CIV/LVI
+     * from the previous write otherwise drops subsequent PCM buffers. */
+    g_ring_active = 0;
+    io_out8(g_nabm_base + NABM_PO_CR, PO_CR_RR);
+    hw_deadline_t reset_deadline = hw_deadline_start();
+    while (io_in8(g_nabm_base + NABM_PO_CR) & PO_CR_RR) {
+        if (hw_deadline_expired_ms(&reset_deadline, AC97_RESET_TIMEOUT_MS,
+                                   AC97_RESET_MAX_STALL_SPINS)) return -1;
+        cpu_relax();
+    }
+    io_out16(g_nabm_base + NABM_PO_SR, 0x1c); /* clear W1C completion bits */
     memset(g_bdl, 0, sizeof(ac97_bdl_entry_t) * AC97_BDL_ENTRIES);
 
     const int16_t *cursor = samples;
@@ -166,4 +180,138 @@ int ac97_play_pcm16(const int16_t *samples, uint32_t frame_count, int channels) 
     io_out8(g_nabm_base + NABM_PO_CR, 0); /* 停止 bus master */
 
     return timed_out ? -1 : 0;
+}
+
+
+/* VFS streaming endpoint: fixed 48 kHz stereo signed 16-bit PCM.
+ * Use all 32 BDL entries as a continuous ring buffer so back-to-back ALSA
+ * writes advance LVI without resetting or halting the DMA engine (which
+ * otherwise causes audible gaps / buzzer-like artifacts between chunks). */
+#define AC97_RING_CHUNK_BYTES 4096U
+#define AC97_RING_MAX_QUEUED  8U
+
+static int16_t pcm_ring[AC97_BDL_ENTRIES][AC97_RING_CHUNK_BYTES / 2]
+    __attribute__((aligned(4096)));
+static uint32_t pcm_owner;
+static uint64_t pcm_bytes;
+
+static uint32_t pcm_last_pid;
+static uint64_t pcm_next_log = 192000;
+
+static void ac97_put_dec(uint64_t v) {
+    char buf[21];
+    int n = 0;
+    do {
+        buf[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v);
+    while (n--) console_putchar(buf[n]);
+}
+
+static int ac97_ring_reset(void) {
+    io_out8(g_nabm_base + NABM_PO_CR, PO_CR_RR);
+    hw_deadline_t reset_deadline = hw_deadline_start();
+    while (io_in8(g_nabm_base + NABM_PO_CR) & PO_CR_RR) {
+        if (hw_deadline_expired_ms(&reset_deadline, AC97_RESET_TIMEOUT_MS,
+                                   AC97_RESET_MAX_STALL_SPINS))
+            return -1;
+        cpu_relax();
+    }
+    io_out16(g_nabm_base + NABM_PO_SR, 0x1c);
+    memset(g_bdl, 0, sizeof(ac97_bdl_entry_t) * AC97_BDL_ENTRIES);
+    io_out32(g_nabm_base + NABM_PO_BDBAR, (uint32_t)g_bdl_phys);
+    g_ring_write_idx = 0;
+    g_ring_active = 0;
+    return 0;
+}
+
+int ac97_stream_write(const void *data, uint32_t bytes) {
+    if (!bytes) return 0;
+    if (!data || (bytes & 3u)) return -1;
+    task_t *self = task_current();
+    uint32_t pid = self ? self->id : 0;
+    uint32_t owner = self ? self->id + 1 : UINT32_MAX;
+    uint32_t expected;
+    do {
+        expected = 0;
+        if (__atomic_compare_exchange_n(&pcm_owner, &expected, owner, 0,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
+        task_yield();
+    } while (1);
+    if (!ac97_present() && ac97_init() != 0) {
+        __atomic_store_n(&pcm_owner, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+
+    uint16_t sr = io_in16(g_nabm_base + NABM_PO_SR);
+    uint8_t cr = io_in8(g_nabm_base + NABM_PO_CR);
+    if (!g_ring_active || (sr & PO_SR_DCH) || !(cr & PO_CR_RPBM)) {
+        if (ac97_ring_reset() != 0) {
+            __atomic_store_n(&pcm_owner, 0, __ATOMIC_RELEASE);
+            return -1;
+        }
+    }
+
+    uint32_t done = 0;
+    while (done < bytes) {
+        uint32_t chunk = bytes - done;
+        if (chunk > AC97_RING_CHUNK_BYTES) chunk = AC97_RING_CHUNK_BYTES;
+
+        if (g_ring_active) {
+            hw_deadline_t wait_deadline = hw_deadline_start();
+            for (;;) {
+                sr = io_in16(g_nabm_base + NABM_PO_SR);
+                if (sr & PO_SR_DCH) {
+                    if (ac97_ring_reset() != 0) {
+                        __atomic_store_n(&pcm_owner, 0, __ATOMIC_RELEASE);
+                        return done ? (int)done : -1;
+                    }
+                    break;
+                }
+                uint8_t civ = io_in8(g_nabm_base + NABM_PO_CIV) & (AC97_BDL_ENTRIES - 1);
+                uint8_t queued = (uint8_t)((g_ring_write_idx - civ) & (AC97_BDL_ENTRIES - 1));
+                if (queued < AC97_RING_MAX_QUEUED) break;
+                task_yield();
+                if (hw_deadline_expired_ms(&wait_deadline, AC97_PLAYBACK_MARGIN_MS,
+                                           AC97_PLAYBACK_MAX_STALL_SPINS)) {
+                    if (ac97_ring_reset() != 0) {
+                        __atomic_store_n(&pcm_owner, 0, __ATOMIC_RELEASE);
+                        return done ? (int)done : -1;
+                    }
+                    break;
+                }
+            }
+        }
+
+        uint8_t idx = g_ring_write_idx;
+        memcpy(pcm_ring[idx], (const uint8_t *)data + done, chunk);
+        uint64_t phys = vmm_virt_to_phys((uint64_t)(uintptr_t)pcm_ring[idx]);
+        if (phys > UINT32_MAX) break;
+        g_bdl[idx].buffer_ptr = (uint32_t)phys;
+        g_bdl[idx].num_samples = (uint16_t)(chunk / 2);
+        g_bdl[idx].flags = 0;
+        __asm__ volatile("" ::: "memory");
+        io_out8(g_nabm_base + NABM_PO_LVI, idx);
+        if (!g_ring_active) {
+            io_out8(g_nabm_base + NABM_PO_CR, PO_CR_RPBM);
+            g_ring_active = 1;
+        }
+        g_ring_write_idx = (uint8_t)((idx + 1) & (AC97_BDL_ENTRIES - 1));
+        done += chunk;
+    }
+
+    if (!pcm_bytes && done) console_puts("[AUDIO] PCM 48000Hz stereo S16_LE ring DMA started\n");
+    pcm_bytes += done;
+    if (done && (pid != pcm_last_pid || pcm_bytes >= pcm_next_log)) {
+        pcm_last_pid = pid;
+        pcm_next_log = pcm_bytes + 192000;
+        console_puts("[AUDIO] PCM stream pid=");
+        ac97_put_dec(pid);
+        console_puts(" bytes=");
+        ac97_put_dec(pcm_bytes);
+        console_putchar('\n');
+    }
+    __atomic_store_n(&pcm_owner, 0, __ATOMIC_RELEASE);
+    return done ? (int)done : -1;
 }

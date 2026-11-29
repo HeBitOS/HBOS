@@ -189,6 +189,9 @@ static void drm_event_push(uint32_t type, uint64_t user_data, uint32_t crtc_id) 
  * 只拷两边都存在的行列；模式与 fb 尺寸已在 SETCRTC/PAGE_FLIP 校验过，
  * 所以这里的 min() 只是防止 selftest 用非面板尺寸的缓冲做验证。
  */
+static uint8_t *g_drm_shadow;
+static uint32_t g_drm_shadow_size;
+
 static void drm_scanout(const drm_fb_t *fb) {
     if (!g_drm.have_real_fb || !g_drm.fb_addr || !fb) return;
     drm_dumb_t *dumb = drm_dumb_find(fb->handle);
@@ -201,6 +204,36 @@ static void drm_scanout(const drm_fb_t *fb) {
 
     const uint8_t *src = (const uint8_t *)(uintptr_t)dumb->phys;
     uint8_t *dst = (uint8_t *)g_drm.fb_addr;
+
+    uint32_t need = rows * bytes;
+    if (!g_drm_shadow && need > 0) {
+        uint32_t pages = (need + 4095U) / 4096U;
+        uint64_t phys = pmm_alloc_blocks(pages);
+        if (phys) {
+            g_drm_shadow = (uint8_t *)(uintptr_t)phys;
+            g_drm_shadow_size = need;
+            /* First frame: copy everything and populate shadow */
+            for (uint32_t y = 0; y < rows; y++) {
+                const uint8_t *srow = src + (uint64_t)y * src_pitch;
+                memcpy(dst + (uint64_t)y * dst_pitch, srow, bytes);
+                memcpy(g_drm_shadow + (uint64_t)y * bytes, srow, bytes);
+            }
+            return;
+        }
+    }
+
+    if (g_drm_shadow && g_drm_shadow_size >= need) {
+        for (uint32_t y = 0; y < rows; y++) {
+            const uint8_t *srow = src + (uint64_t)y * src_pitch;
+            uint8_t *shrow = g_drm_shadow + (uint64_t)y * bytes;
+            if (memcmp(shrow, srow, bytes) != 0) {
+                memcpy(dst + (uint64_t)y * dst_pitch, srow, bytes);
+                memcpy(shrow, srow, bytes);
+            }
+        }
+        return;
+    }
+
     for (uint32_t y = 0; y < rows; y++)
         memcpy(dst + (uint64_t)y * dst_pitch, src + (uint64_t)y * src_pitch,
                bytes);

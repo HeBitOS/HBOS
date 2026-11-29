@@ -1,6 +1,6 @@
 /**
  * @file    smp.h
- * @brief   导出 55 个接口（2 类型 / 31 宏 / 23 函数）
+ * @brief   导出 59 个接口（2 类型 / 31 宏 / 26 函数）
  *
  * @layer   core
  * @owner   src/
@@ -67,7 +67,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define MAX_CPUS 8
+#define MAX_CPUS 16
 
 #define APIC_ID_MASK  0xFF000000
 
@@ -141,6 +141,8 @@ void smp_init(void);
 int smp_cpu_count(void);
 void smp_send_ipi(uint32_t apic_id, uint32_t vector);
 void smp_tlb_shootdown(void);
+void smp_tlb_shootdown_mm(uint64_t pml4_phys);
+void smp_tlb_poll(void);
 void smp_send_reschedule(int cpu);
 int  smp_sched_trylock_other(int cpu);
 void smp_sched_unlock_other(int cpu);
@@ -148,6 +150,9 @@ uint32_t smp_get_apic_id(void);
 
 /** 调用者所在核心的编号（0..smp_cpu_count()-1）。smp_init 之前恒为 0。 */
 int smp_cpu_index(void);
+/** 严格版：真的是 BSP 才返回 0，查不到本核（未登记）返回 -1。
+ *  可重入锁/持有者标记必须用它，不能用带 0 兜底的 smp_cpu_index()。 */
+int smp_cpu_index_exact(void);
 /** 给本核 LAPIC 发 EOI（LAPIC 定时器/LINT 的向量必须走这里，不能发 PIC）。 */
 void smp_lapic_eoi(void);
 /** 启动本核的周期性 LAPIC 定时器，用于 AP 上的时间片抢占。 */

@@ -31,7 +31,7 @@
 
 #include "../string.h"   /* 字级 memset/memcpy：见文件头"复杂度与取舍" */
 
-#define HEAP_POOL_SIZE   (2U * 1024U * 1024U)
+#define HEAP_POOL_SIZE   (16U * 1024U * 1024U)
 #define HEAP_ALIGN       16U
 #define HEAP_MAGIC       0x48454150U
 #define HEAP_ALIGN_MAGIC 0x4842414C49474E31ULL

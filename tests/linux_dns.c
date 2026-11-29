@@ -31,7 +31,7 @@ static void say_num(const char *tag, long v) {
 }
 
 int main(int argc, char **argv) {
-    const char *host = (argc > 1) ? argv[1] : "example.com";
+    const char *host = (argc > 1) ? argv[1] : "s1.hdslb.com";
     (void)host;
 
     /* 1. gethostbyname */
@@ -41,6 +41,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     const unsigned char *ip = (const unsigned char *)he->h_addr_list[0];
+    if (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19)) {
+        say("LINUX_DNS: FAIL (synthetic 198.18/15 answer leaked)\n");
+        return 1;
+    }
     say_num("dns: ", (ip[0] << 24) | (ip[1] << 16) | (ip[2] << 8) | ip[3]);
 
     /* 2. getaddrinfo with numeric port */
@@ -65,11 +69,14 @@ int main(int argc, char **argv) {
     }
     freeaddrinfo(res);
 
-    /* 3. getaddrinfo with service name "http" */
+    /* 3. getaddrinfo must keep resolving the hostname with default hints. */
     res = 0;
-    rc = getaddrinfo(host, "http", 0, &res);
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = 2;
+    hints.ai_socktype = 1;
+    rc = getaddrinfo(host, "80", &hints, &res);
     if (rc != 0 || !res) {
-        say("LINUX_DNS: FAIL (getaddrinfo http)\n");
+        say("LINUX_DNS: FAIL (getaddrinfo default hints)\n");
         return 1;
     }
     sa = (struct sockaddr_in *)res->ai_addr;

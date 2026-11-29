@@ -21,11 +21,22 @@ static int g_frame_count = 0;
 static int g_exit_after_frames = 0;
 static uint32_t g_serial = 1;
 
+struct fb_surface;
+
 static struct wl_resource *g_main_surf = NULL;
+static struct fb_surface *g_cursor_surf = NULL;
 static struct wl_resource *g_ptr_res = NULL;
 static struct wl_resource *g_kbd_res = NULL;
-static int g_focus_sent = 0;
+static int g_kbd_focus_sent = 0;
+static int g_ptr_focus_sent = 0;
 static int32_t g_mx = 960, g_my = 540;
+static int32_t g_cursor_hotspot_x, g_cursor_hotspot_y;
+static int g_cursor_dirty = 1;
+static int g_cursor_drawn;
+static int32_t g_cursor_drawn_x, g_cursor_drawn_y;
+static uint32_t g_cursor_drawn_w, g_cursor_drawn_h;
+static uint8_t *g_cursor_underlay;
+static size_t g_cursor_underlay_size;
 
 struct fb_surface {
     struct wl_resource *res;
@@ -36,8 +47,10 @@ struct fb_surface {
      * 存副本而不是存 wl_shm_buffer 指针：buffer release 之后指针可能被复用。 */
     uint8_t *last_px;
     uint32_t last_w, last_h;
+    uint32_t last_format;
     uint32_t commit_count;
     int is_cursor;
+    int cursor_has_pixels;
 };
 
 struct fb_xdg_surface {
@@ -50,39 +63,202 @@ struct fb_toplevel {
     struct fb_xdg_surface *xs;
 };
 
+static void fb_present_cursor(void);
+
 static uint32_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
 }
 
+static void fb_restore_cursor_underlay(void) {
+    if (!g_fb || !g_cursor_underlay || !g_cursor_drawn) return;
+    for (uint32_t sy = 0; sy < g_cursor_drawn_h; sy++) {
+        int32_t dy = g_cursor_drawn_y + (int32_t)sy;
+        if (dy < 0 || dy >= (int32_t)g_fb_h) continue;
+        for (uint32_t sx = 0; sx < g_cursor_drawn_w; sx++) {
+            int32_t dx = g_cursor_drawn_x + (int32_t)sx;
+            if (dx < 0 || dx >= (int32_t)g_fb_w) continue;
+            memcpy(g_fb + (size_t)dy * g_fb_pitch + (size_t)dx * 4,
+                   g_cursor_underlay + ((size_t)sy * g_cursor_drawn_w + sx) * 4,
+                   4);
+        }
+    }
+}
+
+static int fb_capture_cursor_underlay(int32_t x, int32_t y,
+                                      uint32_t w, uint32_t h) {
+    if (!g_fb || !w || !h || w > 256 || h > 256) return -1;
+    size_t need = (size_t)w * h * 4;
+    if (need > g_cursor_underlay_size) {
+        uint8_t *p = realloc(g_cursor_underlay, need);
+        if (!p) return -1;
+        g_cursor_underlay = p;
+        g_cursor_underlay_size = need;
+    }
+    for (uint32_t sy = 0; sy < h; sy++) {
+        int32_t dy = y + (int32_t)sy;
+        for (uint32_t sx = 0; sx < w; sx++) {
+            int32_t dx = x + (int32_t)sx;
+            uint8_t *dst = g_cursor_underlay + ((size_t)sy * w + sx) * 4;
+            if (dx < 0 || dy < 0 || dx >= (int32_t)g_fb_w || dy >= (int32_t)g_fb_h)
+                memset(dst, 0, 4);
+            else
+                memcpy(dst, g_fb + (size_t)dy * g_fb_pitch + (size_t)dx * 4, 4);
+        }
+    }
+    return 0;
+}
+
+static void fb_draw_fallback_cursor(int32_t x, int32_t y) {
+    /* Small black outline + white arrow. This is deliberately independent of
+     * KWin's cursor surface, so a missing/late set_cursor cannot hide input. */
+    static const char *shape[] = {
+        "X                 ",
+        "XX                ",
+        "X.X               ",
+        "X..X              ",
+        "X...X             ",
+        "X....X            ",
+        "X.....X           ",
+        "X......X          ",
+        "X.......X         ",
+        "X........X        ",
+        "X.........X       ",
+        "X..........X      ",
+        "X...........X     ",
+        "X............X    ",
+        "X.............X   ",
+        "X..............X  ",
+        "X.........XXXXXX  ",
+        "X....X            ",
+        "X...XX            ",
+        "X..X              ",
+    };
+    for (uint32_t py = 0; py < 20; py++) {
+        for (uint32_t px = 0; px < 18; px++) {
+            char c = shape[py][px];
+            if (c == ' ') continue;
+            int32_t dx = x + (int32_t)px;
+            int32_t dy = y + (int32_t)py;
+            if (dx < 0 || dy < 0 || dx >= (int32_t)g_fb_w || dy >= (int32_t)g_fb_h)
+                continue;
+            uint32_t *dst = (uint32_t *)(g_fb + (size_t)dy * g_fb_pitch + (size_t)dx * 4);
+            *dst = c == 'X' ? 0xFF101010u : 0xFFF8F8F8u;
+        }
+    }
+}
+
+static void fb_draw_cursor_surface(int32_t x, int32_t y,
+                                   const struct fb_surface *s) {
+    if (!s || !s->last_px || !s->last_w || !s->last_h) return;
+    for (uint32_t sy = 0; sy < s->last_h; sy++) {
+        int32_t dy = y + (int32_t)sy;
+        if (dy < 0 || dy >= (int32_t)g_fb_h) continue;
+        for (uint32_t sx = 0; sx < s->last_w; sx++) {
+            int32_t dx = x + (int32_t)sx;
+            if (dx < 0 || dx >= (int32_t)g_fb_w) continue;
+            uint32_t src = ((const uint32_t *)s->last_px)[(size_t)sy * s->last_w + sx];
+            uint32_t a = s->last_format == WL_SHM_FORMAT_XRGB8888
+                       ? 255u : (src >> 24);
+            if (!a) continue;
+            uint32_t *dst = (uint32_t *)(g_fb + (size_t)dy * g_fb_pitch + (size_t)dx * 4);
+            if (a >= 255) {
+                *dst = src;
+            } else {
+                uint32_t old = *dst;
+                uint32_t ia = 255u - a;
+                uint32_t sr = (src >> 16) & 255u;
+                uint32_t sg = (src >> 8) & 255u;
+                uint32_t sb = src & 255u;
+                uint32_t r = sr + (((old >> 16) & 255u) * ia + 127u) / 255u;
+                uint32_t g = sg + (((old >> 8) & 255u) * ia + 127u) / 255u;
+                uint32_t b = sb + ((old & 255u) * ia + 127u) / 255u;
+                if (r > 255u) r = 255u;
+                if (g > 255u) g = 255u;
+                if (b > 255u) b = 255u;
+                *dst = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
+static void fb_present_cursor(void) {
+    if (!g_fb || !g_cursor_dirty) return;
+    if (g_cursor_drawn) {
+        fb_restore_cursor_underlay();
+        g_cursor_drawn = 0;
+    }
+    int32_t x = g_mx;
+    int32_t y = g_my;
+    int use_client_cursor = g_cursor_surf && g_cursor_surf->cursor_has_pixels &&
+                            g_cursor_surf->last_px && g_cursor_surf->last_w &&
+                            g_cursor_surf->last_h;
+    if (use_client_cursor) {
+        static int g_client_cursor_logged = 0;
+        struct fb_surface *s = g_cursor_surf;
+        if (!g_client_cursor_logged) {
+            g_client_cursor_logged = 1;
+            fprintf(stderr, "HBOS_WL_FB_CLIENT_CURSOR %ux%u hot=%d,%d\n",
+                    s->last_w, s->last_h, g_cursor_hotspot_x, g_cursor_hotspot_y);
+        }
+        g_cursor_drawn_x = x - g_cursor_hotspot_x;
+        g_cursor_drawn_y = y - g_cursor_hotspot_y;
+        g_cursor_drawn_w = s->last_w;
+        g_cursor_drawn_h = s->last_h;
+    } else {
+        g_cursor_drawn_x = x;
+        g_cursor_drawn_y = y;
+        g_cursor_drawn_w = 18;
+        g_cursor_drawn_h = 20;
+    }
+    if (fb_capture_cursor_underlay(g_cursor_drawn_x, g_cursor_drawn_y,
+                                   g_cursor_drawn_w, g_cursor_drawn_h) < 0)
+        return;
+    if (use_client_cursor)
+        fb_draw_cursor_surface(g_cursor_drawn_x, g_cursor_drawn_y, g_cursor_surf);
+    else
+        fb_draw_fallback_cursor(x, y);
+    g_cursor_drawn = 1;
+    g_cursor_dirty = 0;
+}
+
 static void maybe_send_focus(void) {
-    if (g_focus_sent || !g_main_surf) return;
-    if (g_kbd_res) {
+    if (!g_main_surf) return;
+    if (g_kbd_res && !g_kbd_focus_sent) {
         struct wl_array keys;
         wl_array_init(&keys);
         wl_keyboard_send_enter(g_kbd_res, g_serial++, g_main_surf, &keys);
         wl_array_release(&keys);
+        g_kbd_focus_sent = 1;
     }
-    if (g_ptr_res) {
+    if (g_ptr_res && !g_ptr_focus_sent) {
         wl_pointer_send_enter(g_ptr_res, g_serial++, g_main_surf,
                               wl_fixed_from_int(g_mx), wl_fixed_from_int(g_my));
         if (wl_resource_get_version(g_ptr_res) >= 5) {
             wl_pointer_send_frame(g_ptr_res);
         }
-    }
-    if (g_kbd_res || g_ptr_res) {
-        g_focus_sent = 1;
+        g_ptr_focus_sent = 1;
     }
 }
 
 static void surf_destroy(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     struct fb_surface *s = wl_resource_get_user_data(r);
-    if (g_main_surf == r) { g_main_surf = NULL; g_focus_sent = 0; }
+    if (g_main_surf == r) {
+        g_main_surf = NULL;
+        g_kbd_focus_sent = 0;
+        g_ptr_focus_sent = 0;
+    }
+    if (g_cursor_surf == s) {
+        g_cursor_surf = NULL;
+        g_cursor_dirty = 1;
+    }
+    if (s && s->last_px) free(s->last_px);
     free(s);
     wl_resource_set_user_data(r, NULL);
     wl_resource_destroy(r);
+    if (g_cursor_dirty) fb_present_cursor();
 }
 static void surf_attach(struct wl_client *c, struct wl_resource *r,
                         struct wl_resource *buf, int32_t x, int32_t y) {
@@ -121,12 +297,45 @@ static void surf_commit(struct wl_client *c, struct wl_resource *r) {
             int32_t w = wl_shm_buffer_get_width(shm);
             int32_t h = wl_shm_buffer_get_height(shm);
             int32_t stride = wl_shm_buffer_get_stride(shm);
-            if (!s->is_cursor && w >= 320 && h >= 240) {
+            if ((s->is_cursor || r != g_main_surf) && w > 0 && h > 0 && w <= 256 && h <= 256 &&
+                (int64_t)stride >= (int64_t)w * 4) {
+                uint32_t cw = (uint32_t)w;
+                uint32_t ch = (uint32_t)h;
+                size_t need = (size_t)cw * ch * 4;
+                wl_shm_buffer_begin_access(shm);
+                const uint8_t *src = wl_shm_buffer_get_data(shm);
+                uint8_t *copy = realloc(s->last_px, need);
+                if (copy && src) {
+                    s->last_px = copy;
+                    s->last_w = cw;
+                    s->last_h = ch;
+                    s->last_format = (uint32_t)wl_shm_buffer_get_format(shm);
+                    s->cursor_has_pixels = 0;
+                    for (uint32_t y = 0; y < ch; y++) {
+                        const uint32_t *src_row = (const uint32_t *)(src + (size_t)y * stride);
+                        uint32_t *dst_row = (uint32_t *)(s->last_px + (size_t)y * cw * 4);
+                        memcpy(dst_row, src_row, (size_t)cw * 4);
+                        for (uint32_t x = 0; x < cw; x++) {
+                            if (s->last_format == WL_SHM_FORMAT_XRGB8888 ||
+                                (src_row[x] >> 24) != 0) {
+                                s->cursor_has_pixels = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (s->is_cursor) g_cursor_dirty = 1;
+                } else if (!copy && s->is_cursor) {
+                    g_cursor_dirty = 1;
+                }
+                wl_shm_buffer_end_access(shm);
+            } else if (!s->is_cursor && w >= 320 && h >= 240) {
                 if (!g_main_surf) {
                     g_main_surf = r;
                     maybe_send_focus();
                 }
                 if (g_fb) {
+                    /* Full-frame blit replaces any previously drawn pointer. */
+                    g_cursor_drawn = 0;
                     wl_shm_buffer_begin_access(shm);
                     const uint8_t *src = wl_shm_buffer_get_data(shm);
                     uint32_t cw = (uint32_t)w < g_fb_w ? (uint32_t)w : g_fb_w;
@@ -166,8 +375,9 @@ static void surf_commit(struct wl_client *c, struct wl_resource *r) {
         }
         wl_buffer_send_release(s->pending_buf);
         s->pending_buf = NULL;
-    } else if (s->last_px && g_fb && !s->is_cursor) {
+    } else if (s->last_px && g_fb && r == g_main_surf) {
         /* 无新 buffer：重放上一帧，让 frame callback 按时归还 */
+        g_cursor_drawn = 0;
         for (uint32_t y = 0; y < s->last_h; y++) {
             memcpy(g_fb + (size_t)y * g_fb_pitch,
                    s->last_px + (size_t)y * s->last_w * 4, s->last_w * 4);
@@ -182,6 +392,10 @@ static void surf_commit(struct wl_client *c, struct wl_resource *r) {
         wl_callback_send_done(s->frame_cb, now_ms());
         wl_resource_destroy(s->frame_cb);
         s->frame_cb = NULL;
+    }
+    if (s->is_cursor || r == g_main_surf) {
+        g_cursor_dirty = 1;
+        fb_present_cursor();
     }
 }
 static void surf_set_btransform(struct wl_client *c, struct wl_resource *r, int32_t t) {
@@ -311,11 +525,21 @@ static void bind_wm(struct wl_client *c, void *data, uint32_t ver, uint32_t id) 
 
 static void ptr_set_cursor(struct wl_client *c, struct wl_resource *r, uint32_t ser,
                            struct wl_resource *surf, int32_t hx, int32_t hy) {
-    (void)c;(void)r;(void)ser;(void)hx;(void)hy;
-    if (surf) {
-        struct fb_surface *s = wl_resource_get_user_data(surf);
-        if (s) s->is_cursor = 1;
+    (void)c; (void)r; (void)ser;
+    struct fb_surface *next = surf ? wl_resource_get_user_data(surf) : NULL;
+    if (g_cursor_surf && g_cursor_surf != next) {
+        g_cursor_surf->is_cursor = 0;
+        g_cursor_surf = NULL;
+        g_cursor_dirty = 1;
     }
+    if (next) {
+        next->is_cursor = 1;
+        g_cursor_surf = next;
+        g_cursor_hotspot_x = hx;
+        g_cursor_hotspot_y = hy;
+        g_cursor_dirty = 1;
+    }
+    fb_present_cursor();
 }
 static void ptr_release(struct wl_client *c, struct wl_resource *r) {
     (void)c;
@@ -393,11 +617,6 @@ static int on_evdev_kbd(int fd, uint32_t mask, void *data) {
     (void)mask; (void)data;
     struct input_event ev;
     while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-        if (ev.type == EV_KEY) {
-            /* 诊断：确认按键事件是否真的到达这里（键鼠交互链的第一环）。 */
-            fprintf(stderr, "HBOS_WL_FB_KEY code=%u val=%d kbd_res=%p\n",
-                    (unsigned)ev.code, (int)ev.value, (void *)g_kbd_res);
-        }
         if (ev.type == EV_KEY && g_kbd_res) {
             uint32_t mod = keycode_to_xkb_mod(ev.code);
             if (mod) {
@@ -420,38 +639,68 @@ static int on_evdev_ptr(int fd, uint32_t mask, void *data) {
     (void)mask; (void)data;
     struct input_event ev;
     int moved = 0;
+    int position_changed = 0;
+    int need_frame = 0;
     while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type == EV_REL) {
-            fprintf(stderr, "HBOS_WL_FB_PTR code=%u val=%d ptr_res=%p\n",
-                    (unsigned)ev.code, (int)ev.value, (void *)g_ptr_res);
-            if (ev.code == REL_X) { g_mx += ev.value; moved = 1; }
-            else if (ev.code == REL_Y) { g_my += ev.value; moved = 1; }
-            else if (ev.code == REL_WHEEL && g_ptr_res) {
+            int32_t val = (int32_t)ev.value;
+            if (ev.code == REL_X) {
+                if (val > 80) val = 80;
+                if (val < -80) val = -80;
+                g_mx += val;
+                moved = 1;
+                position_changed = 1;
+            } else if (ev.code == REL_Y) {
+                if (val > 80) val = 80;
+                if (val < -80) val = -80;
+                g_my += val;
+                moved = 1;
+                position_changed = 1;
+            } else if (ev.code == REL_WHEEL && g_ptr_res) {
+                if (wl_resource_get_version(g_ptr_res) >= 5) {
+                    wl_pointer_send_axis_source(g_ptr_res, WL_POINTER_AXIS_SOURCE_WHEEL);
+                    wl_pointer_send_axis_discrete(g_ptr_res,
+                                                  WL_POINTER_AXIS_VERTICAL_SCROLL, -val);
+                }
                 wl_pointer_send_axis(g_ptr_res, now_ms(),
                                      WL_POINTER_AXIS_VERTICAL_SCROLL,
-                                     wl_fixed_from_int(-ev.value * 15));
+                                     wl_fixed_from_int(-val * 15));
+                need_frame = 1;
             }
             if (g_mx < 0) g_mx = 0;
             if (g_my < 0) g_my = 0;
             if (g_mx >= (int32_t)g_fb_w) g_mx = (int32_t)g_fb_w - 1;
             if (g_my >= (int32_t)g_fb_h) g_my = (int32_t)g_fb_h - 1;
         } else if (ev.type == EV_ABS) {
-            if (ev.code == ABS_X) { g_mx = (ev.value * (int32_t)g_fb_w) / 32768; moved = 1; }
-            else if (ev.code == ABS_Y) { g_my = (ev.value * (int32_t)g_fb_h) / 32768; moved = 1; }
+            if (ev.code == ABS_X) { g_mx = (ev.value * (int32_t)g_fb_w) / 32768; moved = 1; position_changed = 1; }
+            else if (ev.code == ABS_Y) { g_my = (ev.value * (int32_t)g_fb_h) / 32768; moved = 1; position_changed = 1; }
         } else if (ev.type == EV_KEY && g_ptr_res) {
-            wl_pointer_send_button(g_ptr_res, g_serial++, now_ms(), ev.code,
-                                   ev.value ? WL_POINTER_BUTTON_STATE_PRESSED
-                                            : WL_POINTER_BUTTON_STATE_RELEASED);
-        } else if (ev.type == EV_SYN && g_ptr_res) {
             if (moved) {
                 wl_pointer_send_motion(g_ptr_res, now_ms(),
                                        wl_fixed_from_int(g_mx), wl_fixed_from_int(g_my));
                 moved = 0;
             }
+            wl_pointer_send_button(g_ptr_res, g_serial++, now_ms(), ev.code,
+                                   ev.value ? WL_POINTER_BUTTON_STATE_PRESSED
+                                            : WL_POINTER_BUTTON_STATE_RELEASED);
             if (wl_resource_get_version(g_ptr_res) >= 5) {
                 wl_pointer_send_frame(g_ptr_res);
             }
+            need_frame = 0;
         }
+    }
+    if (g_ptr_res && (moved || need_frame)) {
+        if (moved) {
+            wl_pointer_send_motion(g_ptr_res, now_ms(),
+                                   wl_fixed_from_int(g_mx), wl_fixed_from_int(g_my));
+        }
+        if (wl_resource_get_version(g_ptr_res) >= 5) {
+            wl_pointer_send_frame(g_ptr_res);
+        }
+    }
+    if (position_changed) {
+        g_cursor_dirty = 1;
+        fb_present_cursor();
     }
     return 0;
 }
@@ -494,6 +743,8 @@ int main(int argc, char **argv) {
     struct wl_event_loop *loop = wl_display_get_event_loop(dpy);
     int kfd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     int mfd = open("/dev/input/event1", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (kfd >= 0) wl_event_loop_add_fd(loop, kfd, WL_EVENT_READABLE, on_evdev_kbd, NULL);
+    if (mfd >= 0) wl_event_loop_add_fd(loop, mfd, WL_EVENT_READABLE, on_evdev_ptr, NULL);
 
     pid_t child = -1;
     if (argc > 2) {
@@ -510,7 +761,7 @@ int main(int argc, char **argv) {
         if (kfd >= 0) on_evdev_kbd(kfd, 0, NULL);
         if (mfd >= 0) on_evdev_ptr(mfd, 0, NULL);
         wl_display_flush_clients(dpy);
-        wl_event_loop_dispatch(loop, 50);
+        wl_event_loop_dispatch(loop, 16);
         int st = 0;
         if (child > 0 && waitpid(-1, &st, WNOHANG) > 0) {
             fprintf(stderr, "HBOS_WL_FB_CHILD_EXITED st=%d\n", st);

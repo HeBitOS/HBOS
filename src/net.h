@@ -45,9 +45,10 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 /** @brief TCP 连接接收缓冲区大小（字节） */
-#define NET_TCP_RXBUF_SIZE 8192
+#define NET_TCP_RXBUF_SIZE 32768
 
 /**
  * @brief 网卡驱动类型枚举
@@ -170,11 +171,27 @@ int net_tcp_connect_start(uint32_t ip, uint16_t port, net_tcp_conn_t *conn);
  */
 int net_tcp_finish_connect(net_tcp_conn_t *conn);
 
+/* IPv4 datagrams. Handles survive dup/fork via retain/close. Addresses use
+ * the same host-order representation as net_tcp_connect. */
+int net_udp_open(void);
+int net_udp_retain(int handle);
+void net_udp_close(int handle);
+int net_udp_bind(int handle, uint16_t port);
+int net_udp_bind_address(int handle, uint32_t ip, uint16_t port);
+int net_udp_connect(int handle, uint32_t ip, uint16_t port);
+int net_udp_name(int handle, int peer, uint32_t *ip, uint16_t *port);
+int net_udp_ready(int handle);
+int net_udp_send(int handle, uint32_t ip, uint16_t port, const void *data, size_t count);
+int net_udp_recv(int handle, void *data, size_t count, uint32_t *ip, uint16_t *port, int peek);
+
 /** @brief 通过已建立的 TCP 连接发送数据 */
 int net_tcp_send(net_tcp_conn_t *conn, const uint8_t *data, uint32_t len);
 
 /** @brief 从已建立的 TCP 连接接收数据 */
 int net_tcp_recv(net_tcp_conn_t *conn, uint8_t *buf, uint32_t cap, uint32_t *len, uint32_t poll_rounds);
+
+/** @brief 非消费式窥探 TCP 接收缓冲（MSG_PEEK 语义，不推进 rx_head） */
+int net_tcp_peek(net_tcp_conn_t *conn, uint8_t *buf, uint32_t cap, uint32_t *len);
 
 /** @brief 发送 TCP FIN 包关闭连接 */
 void net_tcp_close(net_tcp_conn_t *conn);
@@ -187,6 +204,9 @@ int net_tcp_rx_available(const net_tcp_conn_t *conn);
 
 /** @brief 非消费式查询：连接是否仍打开（可写） */
 int net_tcp_conn_open(const net_tcp_conn_t *conn);
+
+/** @brief 读取连接收发序列号（用于 EPOLLET 边沿去重后重武装） */
+void net_tcp_io_seq(const net_tcp_conn_t *conn, uint32_t *in_seq, uint32_t *out_seq);
 
 /** @brief 泵一次网络收包分发（供 poll/epoll 等待循环处理 AF_INET 收包） */
 void net_pump(void);
@@ -202,6 +222,12 @@ int net_pkt_is_udp(const uint8_t *pkt, uint16_t len);
 
 /** @brief 接受一个 TCP 客户端连接 */
 int net_tcp_accept(uint16_t port, net_tcp_conn_t *conn, uint32_t timeout_ms);
+
+/** @brief 非阻塞检查监听端口是否有已完成握手等待 accept 的连接（并推进 SYN-ACK） */
+int net_tcp_listen_ready(uint16_t port);
+
+/** @brief 获取主网卡当前 IPv4 地址（网络字节序） */
+uint32_t net_primary_ip(void);
 
 /** @brief 一次性完成 TCP 连接、发送请求、接收响应、关闭连接的完整交互 */
 int net_tcp_exchange(uint32_t ip, uint16_t port, const uint8_t *request, uint32_t request_len,

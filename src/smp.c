@@ -11,6 +11,12 @@ static per_cpu_t cpu_data[MAX_CPUS];
 static int cpu_count;
 static uint64_t lapic_base_phys;
 static volatile uint32_t *lapic_base;
+static int g_x2apic_mode = 0;
+static uint32_t g_lapic_ticks_10ms = 625000U;
+static int g_com1_present = -1;
+static uint64_t tlb_requested[MAX_CPUS];
+static uint64_t tlb_completed[MAX_CPUS];
+static volatile uint32_t g_tlb_shootdown_active;
 /* 每核一把调度锁（不是一把全局锁）。
  *
  * 之前用单把全局 sched_lock：任何一个核在持锁状态下卡住（实测 AP 会停在
@@ -72,6 +78,8 @@ void spinlock_acquire(spinlock_t *lock) {
     int me_idx = smp_cpu_index();
     if (me_idx < 0 || me_idx >= MAX_CPUS) me_idx = 0;
     while (__sync_lock_test_and_set(&lock->lock, 1)) {
+        /* A shootdown caller may own this lock with IRQs disabled. */
+        smp_tlb_poll();
         g_wait_lock[me_idx] = (uintptr_t)lock;
         if (++spins == 80000000u) {
             console_puts("\n[SPIN-STUCK] lock=");
@@ -93,21 +101,48 @@ void spinlock_release(spinlock_t *lock) {
     lock->lock = 0;
 }
 static uint32_t lapic_read(uint32_t offset) {
+    if (g_x2apic_mode) {
+        return (uint32_t)rdmsr(0x800U + (offset >> 4));
+    }
     return *(volatile uint32_t *)((uint8_t *)lapic_base + offset);
 }
 
 static void lapic_write(uint32_t offset, uint32_t value) {
+    if (g_x2apic_mode) {
+        wrmsr(0x800U + (offset >> 4), (uint64_t)value);
+        return;
+    }
     *(volatile uint32_t *)((uint8_t *)lapic_base + offset) = value;
 }
 
 static uint32_t lapic_get_id(void) {
+    if (g_x2apic_mode) {
+        return lapic_read(LAPIC_ID);
+    }
     return lapic_read(LAPIC_ID) >> 24;
 }
 
-void smp_send_ipi(uint32_t apic_id, uint32_t vector) {
+static void lapic_write_icr(uint32_t apic_id, uint32_t icr_lo) {
+    if (g_x2apic_mode) {
+        __asm__ volatile("mfence" ::: "memory");
+        wrmsr(0x830U, ((uint64_t)apic_id << 32) | (uint64_t)icr_lo);
+        return;
+    }
+    while (lapic_read(LAPIC_ICR_LO) & LAPIC_ICR_PENDING) {
+        __asm__ volatile("pause");
+    }
     lapic_write(LAPIC_ICR_HI, apic_id << 24);
-    lapic_write(LAPIC_ICR_LO, vector | LAPIC_DELIVERY_FIXED);
-    while (lapic_read(LAPIC_ICR_LO) & LAPIC_ICR_PENDING);
+    lapic_write(LAPIC_ICR_LO, icr_lo);
+    while (lapic_read(LAPIC_ICR_LO) & LAPIC_ICR_PENDING) {
+        __asm__ volatile("pause");
+    }
+}
+
+void smp_send_ipi(uint32_t apic_id, uint32_t vector) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    lapic_write_icr(apic_id, vector | LAPIC_DELIVERY_FIXED);
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
 }
 
 /**
@@ -129,13 +164,52 @@ void smp_send_reschedule(int cpu) {
     smp_send_ipi(cpu_data[cpu].apic_id, IRQ_RESCHEDULE);
 }
 
-void smp_tlb_shootdown(void) {
-    if (cpu_count <= 1 || !lapic_base) return;
-    uint32_t self = smp_get_apic_id();
-    for (int i = 0; i < cpu_count; i++) {
-        if (!cpu_data[i].online || cpu_data[i].apic_id == self) continue;
-        smp_send_ipi(cpu_data[i].apic_id, IRQ_TLB_SHOOTDOWN);
+void smp_tlb_poll(void) {
+    if (!lapic_base || cpu_count <= 1) return;
+    if (!__atomic_load_n(&g_tlb_shootdown_active, __ATOMIC_ACQUIRE)) return;
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    int self = smp_cpu_index();
+    uint64_t requested = __atomic_load_n(&tlb_requested[self], __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&tlb_completed[self], __ATOMIC_RELAXED) != requested) {
+        uint64_t cr3;
+        __asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
+        __atomic_store_n(&tlb_completed[self], requested, __ATOMIC_RELEASE);
     }
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
+}
+
+void smp_tlb_shootdown_mm(uint64_t pml4_phys) {
+    if (cpu_count <= 1 || !lapic_base) return;
+    extern int task_cpu_uses_pml4(int cpu, uint64_t pml4_phys);
+    uint64_t flags, tickets[MAX_CPUS] = {0};
+    /* Pin this call to its CPU; simultaneous callers service one another
+     * while waiting, so neither IRQ masking nor lock ownership deadlocks. */
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    int self = smp_cpu_index();
+    int sent = 0;
+    __atomic_fetch_add(&g_tlb_shootdown_active, 1, __ATOMIC_ACQ_REL);
+    for (int i = 0; i < cpu_count; i++) {
+        if (!cpu_data[i].online || i == self) continue;
+        if (pml4_phys && !task_cpu_uses_pml4(i, pml4_phys)) continue;
+        tickets[i] = __atomic_add_fetch(&tlb_requested[i], 1, __ATOMIC_RELEASE);
+        smp_send_ipi(cpu_data[i].apic_id, IRQ_TLB_SHOOTDOWN);
+        sent = 1;
+    }
+    if (sent) {
+        for (int i = 0; i < cpu_count; i++)
+            while (tickets[i] && __atomic_load_n(&tlb_completed[i], __ATOMIC_ACQUIRE) < tickets[i]) {
+                smp_tlb_poll();
+                __asm__ volatile("pause");
+            }
+    }
+    __atomic_fetch_sub(&g_tlb_shootdown_active, 1, __ATOMIC_RELEASE);
+    smp_tlb_poll();
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
+}
+
+void smp_tlb_shootdown(void) {
+    smp_tlb_shootdown_mm(0);
 }
 
 uint32_t smp_get_apic_id(void) {
@@ -162,12 +236,26 @@ int smp_cpu_count(void) {
 }
 
 int smp_cpu_index(void) {
-    if (!lapic_base || cpu_count <= 0) return 0;
+    int c = smp_cpu_index_exact();
+    return c < 0 ? 0 : c;
+}
+
+/**
+ * @brief 严格版核号查询：查不到返回 -1
+ *
+ * smp_cpu_index() 的 0 兜底对"取本核当前任务"这类用途是安全的，但对
+ * **可重入锁的持有者标记**是灾难：任何一个没登记进 cpu_data[] 的核都会
+ * 被当成 BSP，于是拿 BSP 的标记去和持有者比较，误判成"同核重入"、跳过
+ * 加锁直接输出。控制台锁就是踩了这个坑（串口里出现半行粘连）。
+ * 需要区分"确实是 BSP"和"不知道是哪颗核"的调用方必须用这个版本。
+ */
+int smp_cpu_index_exact(void) {
+    if (!lapic_base || cpu_count <= 0) return 0;   /* 早期/单核：只可能是 BSP */
     uint32_t id = lapic_get_id();
     for (int i = 0; i < cpu_count && i < MAX_CPUS; i++) {
         if (cpu_data[i].apic_id == id) return i;
     }
-    return 0;
+    return -1;
 }
 
 void smp_lapic_eoi(void) {
@@ -175,12 +263,11 @@ void smp_lapic_eoi(void) {
 }
 
 void smp_ap_timer_start(void) {
-    if (!lapic_base) return;
-    /* 分频 16 + 一个固定初值：不需要精确毫秒，只要一个稳定的抢占节拍。
-     * 目标是十几毫秒量级，跟 BSP 的 100Hz PIT 大致同频。 */
+    if (!lapic_base && !g_x2apic_mode) return;
+    /* 分频 16 + BSP 用 PIT 校准出的 10ms 计数值，兼顾 QEMU 与真机。 */
     lapic_write(LAPIC_TIMER_DIV, 0x3);
     lapic_write(LAPIC_LVT_TIMER, IRQ_SMP_TIMER | LAPIC_TIMER_PERIODIC);
-    lapic_write(LAPIC_TIMER_INIT, 200000);
+    lapic_write(LAPIC_TIMER_INIT, g_lapic_ticks_10ms);
 }
 
 /* 调度锁必须"关中断 + 加锁"一起做：
@@ -281,11 +368,35 @@ static void ap_idle(void) {
 /* AP 早期调试通道：这时候 AP 上还没有锁、没有调度器、没有 console，
  * 只能直写 COM1。超时保护避免串口没初始化时死等。 */
 static void ap_serial(const char *s) {
+    if (g_com1_present < 0) {
+        g_com1_present = (io_in8(0x3F8 + 5) != 0xFF) ? 1 : 0;
+    }
+    if (!g_com1_present) return;
     while (*s) {
         int guard = 100000;
         while (!(io_in8(0x3F8 + 5) & 0x20) && --guard) { }
         if (guard > 0) io_out8(0x3F8, (uint8_t)*s);
+        else break;
         s++;
+    }
+}
+
+static void smp_pit_wait_us(uint32_t us) {
+    while (us > 0) {
+        uint32_t chunk = us > 10000U ? 10000U : us;
+        uint32_t ticks = (uint32_t)(((uint64_t)chunk * 1193182ULL + 500000ULL) / 1000000ULL);
+        if (ticks < 1U) ticks = 1U;
+        if (ticks > 0xFFFFU) ticks = 0xFFFFU;
+        uint8_t gate = (uint8_t)((io_in8(0x61) & ~0x02U) | 0x01U);
+        io_out8(0x61, gate);
+        io_out8(0x43, 0xB0);
+        io_out8(0x42, (uint8_t)(ticks & 0xFFU));
+        io_out8(0x42, (uint8_t)((ticks >> 8) & 0xFFU));
+        uint32_t guard = 20000000U;
+        while (!(io_in8(0x61) & 0x20) && --guard) {
+            __asm__ volatile("pause");
+        }
+        us -= chunk;
     }
 }
 
@@ -310,6 +421,16 @@ _Static_assert(MAX_CPUS == GDT_MAX_CPUS,
                "smp.h MAX_CPUS must match cpu.h GDT_MAX_CPUS (TSS descriptor count)");
 
 static void ap_entry(void) {
+    if (g_x2apic_mode) {
+        uint64_t base = rdmsr(0x1B);
+        if (!(base & (1ULL << 11))) {
+            base |= (1ULL << 11);
+            wrmsr(0x1B, base);
+        }
+        if (!(base & (1ULL << 10))) {
+            wrmsr(0x1B, base | (1ULL << 10));
+        }
+    }
     lapic_write(LAPIC_SPURIOUS, lapic_read(LAPIC_SPURIOUS) | LAPIC_ENABLE | 0xFF);
     lapic_write(LAPIC_TPR, 0);
 
@@ -329,10 +450,11 @@ static void ap_entry(void) {
         gdt_idt_load_ap(my_idx, stack_top);
         fpu_enable();
         pat_init();
-        cpu_data[my_idx].online = 1;
         ap_serial("[AP] online cpu=");
         ap_serial_uint((uint32_t)my_idx);
         ap_serial("\n");
+        __sync_synchronize();
+        cpu_data[my_idx].online = 1;
     }
 
     /* BSP 的 task_init() 在这之后才跑，调度器（每核就绪队列 + 各核空闲
@@ -398,22 +520,22 @@ static int start_ap(uint32_t apic_id, uint32_t cpu_idx) {
      * ——这正是之前"STARTUP IPI 之后整机复位"的根因。 */
     *(volatile uint32_t *)(uintptr_t)(TRAMPOLINE_ADDR + 0xFE0) = cpu_idx;
     *(volatile uint64_t *)(uintptr_t)(TRAMPOLINE_ADDR + 0xFE8) = read_cr3();
-    *(volatile uint64_t *)(uintptr_t)(TRAMPOLINE_ADDR + 0xFF0) = TRAMPOLINE_ADDR + 0x1000;
+    *(volatile uint64_t *)(uintptr_t)(TRAMPOLINE_ADDR + 0xFF0) =
+        (uint64_t)(uintptr_t)&ap_kernel_stack[cpu_idx][AP_STACK_SIZE];
     *(volatile uint64_t *)(uintptr_t)(TRAMPOLINE_ADDR + 0xFF8) = (uint64_t)(uintptr_t)ap_entry;
 
-    lapic_write(LAPIC_ICR_HI, apic_id << 24);
-    lapic_write(LAPIC_ICR_LO, LAPIC_DELIVERY_INIT | LAPIC_LEVEL_ASSERT | LAPIC_EDGE);
-    for (volatile int i = 0; i < 100000; i++) __asm__ volatile("pause");
-    lapic_write(LAPIC_ICR_HI, apic_id << 24);
-    lapic_write(LAPIC_ICR_LO, LAPIC_DELIVERY_INIT | LAPIC_LEVEL_DEASSERT | LAPIC_EDGE);
-    for (volatile int i = 0; i < 100000; i++) __asm__ volatile("pause");
+    lapic_write_icr(apic_id, LAPIC_DELIVERY_INIT | LAPIC_LEVEL_ASSERT | LAPIC_EDGE);
+    smp_pit_wait_us(10000);
+    lapic_write_icr(apic_id, LAPIC_DELIVERY_INIT | LAPIC_LEVEL_DEASSERT | LAPIC_EDGE);
+    smp_pit_wait_us(200);
 
     uint8_t vector = (uint8_t)(TRAMPOLINE_ADDR >> 12);
     for (int i = 0; i < 2; i++) {
-        lapic_write(LAPIC_ICR_HI, apic_id << 24);
-        lapic_write(LAPIC_ICR_LO, LAPIC_DELIVERY_STARTUP | vector);
-        for (volatile int j = 0; j < 200000; j++) __asm__ volatile("pause");
-        if (cpu_data[cpu_idx].online) return 0;
+        lapic_write_icr(apic_id, LAPIC_DELIVERY_STARTUP | vector);
+        for (int w = 0; w < 200; w++) {
+            if (cpu_data[cpu_idx].online) return 0;
+            smp_pit_wait_us(100);
+        }
     }
 
     return -1;
@@ -433,6 +555,9 @@ void smp_init(void) {
     }
     lapic_base = (volatile uint32_t *)(uintptr_t)lapic_base_phys;
 
+    uint64_t apic_base_msr = rdmsr(0x1B);
+    g_x2apic_mode = ((apic_base_msr & (1ULL << 10)) != 0) ? 1 : 0;
+
     cpu_data[0].apic_id = lapic_get_id();
     cpu_data[0].enabled = 1;
     cpu_data[0].online = 1;
@@ -440,25 +565,44 @@ void smp_init(void) {
 
     lapic_write(LAPIC_SPURIOUS, lapic_read(LAPIC_SPURIOUS) | LAPIC_ENABLE | 0xFF);
     lapic_write(LAPIC_TPR, 0);
+    lapic_write(LAPIC_LVT_LINT0, 0x0700U); /* Virtual Wire Mode ExtINT for 8259 PIC under UEFI */
+
+    /* 用 PIT Ch2 实测校准 LAPIC 定时器 10ms 周期计数，避免真机频率失配 */
+    lapic_write(LAPIC_TIMER_DIV, 0x3);
+    lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_MASK);
+    lapic_write(LAPIC_TIMER_INIT, 0xFFFFFFFFU);
+    smp_pit_wait_us(10000);
+    uint32_t cur = lapic_read(LAPIC_TIMER_CUR);
+    uint32_t elapsed = (cur <= 0xFFFFFFFFU) ? (0xFFFFFFFFU - cur) : 0U;
+    lapic_write(LAPIC_TIMER_INIT, 0);
+    if (elapsed < 5000U || elapsed > 20000000U) {
+        elapsed = 625000U;
+    }
+    g_lapic_ticks_10ms = elapsed;
 
     if (!madt || madt->cpu_count <= 1) {
         return;
     }
 
-    /* 逐个拉起 AP。失败就停在已经起来的数量上，不再重试——复位循环比
-     * "少用几个核"糟得多。 */
-    for (int i = 1; i < MAX_CPUS && i < madt->cpu_count; i++) {
-        if (!(madt->cpus[i].flags & 1)) continue;   /* MADT flags bit0 = enabled */
-        cpu_data[i].apic_id = madt->cpus[i].apic_id;
-        cpu_data[i].enabled = 1;
-        if (start_ap(cpu_data[i].apic_id, (uint32_t)i) != 0) {
-            cpu_data[i].enabled = 0;
+    /* 紧凑索引拉起 AP：跳过 BSP 自身与 MADT 未启用的项，保证 cpu_data[0..cpu_count-1] 无空洞。 */
+    int next_idx = 1;
+    for (int m = 0; m < madt->cpu_count && next_idx < MAX_CPUS; m++) {
+        uint32_t flags = madt->cpus[m].flags;
+        uint32_t apic_id = madt->cpus[m].apic_id;
+        if (!((flags & 1U) || (flags & 2U))) continue;
+        if (apic_id == cpu_data[0].apic_id) continue;
+        cpu_data[next_idx].apic_id = apic_id;
+        cpu_data[next_idx].enabled = 1;
+        if (start_ap(apic_id, (uint32_t)next_idx) != 0) {
+            cpu_data[next_idx].enabled = 0;
+            cpu_data[next_idx].apic_id = 0;
             ap_serial("[AP] bring-up failed cpu=");
-            ap_serial_uint((uint32_t)i);
+            ap_serial_uint((uint32_t)next_idx);
             ap_serial("\n");
-            break;
+            continue;
         }
-        cpu_count = i + 1;
+        next_idx++;
+        cpu_count = next_idx;
     }
     ap_serial("[SMP] online cpus=");
     ap_serial_uint((uint32_t)cpu_count);

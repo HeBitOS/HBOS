@@ -510,7 +510,7 @@ static void cmd_fg(int argc, char **argv) {
     task_setpgid(id, id);                 /* 独立进程组，^C/^Z 只作用于它 */
     tty_set_foreground(id);
     task_kill(id, SIGCONT);
-    while (t->state != TASK_TERMINATED && !t->stopped) task_yield();
+    while (t->state != TASK_TERMINATED && !t->stopped) task_sleep_ticks(1);
     tty_set_foreground(0);
     if (t->state != TASK_TERMINATED) { console_puts("\n[stopped] "); console_puts(t->name); console_putchar('\n'); }
 }

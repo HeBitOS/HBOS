@@ -1,0 +1,10 @@
+{
+  "KPackageStructure": "Plasma/Wallpaper",
+  "KPlugin": {
+    "Id": "org.hbos.next",
+    "Name": "Breeze Next",
+    "Description": "Breeze Next image rendered by Plasma on HBOS",
+    "License": "GPL-2.0-or-later",
+    "Version": "1.0"
+  }
+}

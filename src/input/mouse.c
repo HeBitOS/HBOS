@@ -3,6 +3,7 @@
 #include "../core/cpu.h"
 #include "../core/io.h"
 #include "../core/wait.h"
+#include "../smp.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -50,9 +51,11 @@ static uint8_t packet_i;
 /* 128 字节只有 ~32 个包：GUI 在 1080p 下画一整帧要上百毫秒（TCG），
  * 期间 IRQ 持续塞字节，队列一满就丢字节——丢字节 = 包流错位 = 乱码包。
  * 扩到 256 少丢一些，剩下的靠下面的自愈逻辑兜底。 */
-static volatile uint8_t mouse_raw_queue[256];
-static volatile uint8_t mouse_raw_head = 0;
-static volatile uint8_t mouse_raw_tail = 0;
+#define MOUSE_RAW_Q 1024
+static volatile uint8_t mouse_raw_queue[MOUSE_RAW_Q];
+static volatile uint16_t mouse_raw_head = 0;
+static volatile uint16_t mouse_raw_tail = 0;
+static spinlock_t ps2_mouse_lock;
 
 enum {
     MOUSE_BACKEND_NONE = 0,
@@ -291,17 +294,30 @@ extern void kb_clear_modifiers(void);
 
 
 void ps2_mouse_enqueue_byte(uint8_t b) {
-    uint8_t next = (uint8_t)((mouse_raw_head + 1) & 255);
-    if (next == mouse_raw_tail) return; /* drop if full */
-    mouse_raw_queue[mouse_raw_head] = b;
-    mouse_raw_head = next;
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&ps2_mouse_lock);
+    uint16_t next = (uint16_t)((mouse_raw_head + 1) & (MOUSE_RAW_Q - 1));
+    if (next != mouse_raw_tail) {
+        mouse_raw_queue[mouse_raw_head] = b;
+        mouse_raw_head = next;
+    }
+    spinlock_release(&ps2_mouse_lock);
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
 static int ps2_mouse_dequeue_byte(void) {
-    if (mouse_raw_tail == mouse_raw_head) return -1;
-    uint8_t b = mouse_raw_queue[mouse_raw_tail];
-    mouse_raw_tail = (uint8_t)((mouse_raw_tail + 1) & 255);
-    return b;
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&ps2_mouse_lock);
+    int res = -1;
+    if (mouse_raw_tail != mouse_raw_head) {
+        res = mouse_raw_queue[mouse_raw_tail];
+        mouse_raw_tail = (uint16_t)((mouse_raw_tail + 1) & (MOUSE_RAW_Q - 1));
+    }
+    spinlock_release(&ps2_mouse_lock);
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+    return res;
 }
 
 /** @brief PS/2 原始队列里是否还有待解析字节（宽限期判定用） */
@@ -365,9 +381,11 @@ static int ps2_mouse_poll(mouse_event_t *ev) {
 
     while (1) {
         int queued = ps2_mouse_dequeue_byte();
+        int have_byte = 0;
         uint8_t b = 0;
         if (queued >= 0) {
             b = (uint8_t)queued;
+            have_byte = 1;
         } else {
             /* Fallback if no queued bytes (e.g. IRQ12 unavailable): poll the
              * physical port. With IRQ12 unmasked the ISR fills the queue and
@@ -378,11 +396,12 @@ static int ps2_mouse_poll(mouse_event_t *ev) {
                 uint8_t status = io_in8(PS2_STATUS);
                 if (status & 0x20) {
                     b = io_in8(PS2_DATA);
+                    have_byte = 1;
                 }
             }
             restore_interrupt_state(interrupts_were_enabled);
         }
-        if (b == 0 && queued < 0) break;
+        if (!have_byte) break;
 
         if (packet_i == 0 && !(b & 0x08)) {
             sync_skips++;
@@ -406,20 +425,8 @@ static int ps2_mouse_poll(mouse_event_t *ev) {
              * 高速甩鼠标丢一个样本肉眼不可见。 */
             continue;
         }
-        /* X 锁死自适应：设备包长与 mouse_packet_size 不一致时（滚轮探测
-         * 半途失败 / 设备被魔法序列留在 4 字节模式），X 位移会一直为 0 而
-         * Y 正常。连续 24 个包都这样就把包长翻过来，几帧内自愈，不依赖
-         * 96 字节的 sync 统计（那条在"错位后仍能对齐 flags 字节"时不触发）。 */
-        static uint32_t x_stuck_packets;
-        if (x == 0 && y != 0) {
-            if (++x_stuck_packets >= 24) {
-                mouse_packet_size = (mouse_packet_size == 3) ? 4 : 3;
-                packet_i = 0;
-                x_stuck_packets = 0;
-            }
-        } else if (x != 0) {
-            x_stuck_packets = 0;
-        }
+        /* 不再以"连续 X==0 && Y!=0"翻转 mouse_packet_size：纯竖直移动
+         * 超过 24 包会误翻包长，反而造成 PS/2 字节流错位、鼠标乱飞和假滚轮。 */
         int z = 0;
         if (mouse_packet_size == 4) {
             z = (int)(packet[3] & 0x0F);
@@ -441,31 +448,18 @@ static int ps2_mouse_poll(mouse_event_t *ev) {
             }
             last_z = z;
         }
-        /* 同时注入 evdev（/dev/input/event1）。
-         * 之前 `evdev_inject_rel/btn` 在内核里零调用，Wayland 服务端读不到
-         * 任何指针事件 —— KDE 里鼠标完全不动、也点不了窗口（因此键盘
-         * 即使送到了 KWin 也没有焦点窗口可以投递）。 */
+        /* 同时原子注入 evdev（/dev/input/event1）：单包合成一个带时间戳的
+         * 完整 evdev 帧（REL_X + REL_Y + REL_WHEEL + BTN_* + SYN_REPORT）。
+         * PS/2 IntelliMouse 滚轮向上为 -1、向下为 +1，Linux REL_WHEEL 相反，
+         * 所以这里取 -z。 */
         {
-            extern int evdev_inject_rel(uint32_t dev, uint16_t code, int32_t value);
-            extern int evdev_inject_btn(uint32_t dev, uint16_t btn, int32_t value);
-            if (x) (void)evdev_inject_rel(1, 0, x);        /* REL_X */
-            if (y) (void)evdev_inject_rel(1, 1, -y);       /* REL_Y */
-            if (z) (void)evdev_inject_rel(1, 8, z);        /* REL_WHEEL */
-            {
-                static int prev_buttons = -1;
-                int b = (int)(packet[0] & 0x07);
-                if (b != prev_buttons) {
-                    for (int i = 0; i < 3; i++) {
-                        int nb = (b >> i) & 1;
-                        int pb = (prev_buttons < 0) ? 0 : ((prev_buttons >> i) & 1);
-                        if (nb != pb)
-                            (void)evdev_inject_btn(1, (uint16_t)(0x110 + i), nb);
-                    }
-                    prev_buttons = b;
-                }
-            }
+            extern int evdev_inject_mouse_frame(uint32_t dev, int32_t dx,
+                                                int32_t dy, int32_t wheel,
+                                                uint32_t buttons);
+            (void)evdev_inject_mouse_frame(1, x, -y, -z,
+                                           (uint32_t)(packet[0] & 0x07));
         }
-        ps2_q_push(x, -y, z, (int)(packet[0] & 0x07));
+        ps2_q_push(x, -y, -z, (int)(packet[0] & 0x07));
     }
 
     if (ps2_q_tail != ps2_q_head) {
@@ -486,12 +480,12 @@ static int ps2_mouse_poll(mouse_event_t *ev) {
  * 位移依旧按 PS/2 后端同样的约定累加到 mouse_event_t。
  */
 static int usb_mouse_poll(mouse_event_t *ev) {
+    static uint32_t last_usb_buttons = 0;
     hid_mouse_report_t report;
     if (usb_mouse_get_report(&report) < 0) return 0;
     if (report.dx == 0 && report.dy == 0 && report.dz == 0 &&
-        report.buttons == 0) return 0;
+        report.buttons == last_usb_buttons) return 0;
 
-    static uint32_t last_usb_buttons = 0;
     if (report.buttons != last_usb_buttons) {
         kb_clear_modifiers();
         last_usb_buttons = report.buttons;
@@ -501,6 +495,13 @@ static int usb_mouse_poll(mouse_event_t *ev) {
     ev->dy = report.dy;
     ev->dz = report.dz;
     ev->buttons = (int)(report.buttons & (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE));
+    {
+        extern int evdev_inject_mouse_frame(uint32_t dev, int32_t dx,
+                                            int32_t dy, int32_t wheel,
+                                            uint32_t buttons);
+        (void)evdev_inject_mouse_frame(1, report.dx, report.dy, report.dz,
+                                       (uint32_t)(report.buttons & 0x07));
+    }
     return 1;
 }
 
@@ -512,18 +513,26 @@ static int usb_mouse_poll(mouse_event_t *ev) {
  * 由 PIT 定时器周期性调用这里，把积压的字节解析掉 —— 解析过程中会同步
  * 注入 evdev（见 packet 处理里的 evdev_inject_rel/btn）。
  */
+static volatile uint32_t mouse_drain_busy;
+
 void mouse_drain_irq(void) {
     /* 只在使用 HBOS 自己的 GUI 时才会调 mouse_init()；KDE/Wayland 会话
      * 走的是 /dev/input/event1，没人初始化 PS/2 鼠标，所以这里按需拉起。 */
+    if (__atomic_exchange_n(&mouse_drain_busy, 1, __ATOMIC_ACQUIRE) != 0)
+        return;
     if (!mouse_ready) {
         extern int mouse_init(void);
         (void)mouse_init();
-        if (!mouse_ready) return;
+        if (!mouse_ready) {
+            __atomic_store_n(&mouse_drain_busy, 0, __ATOMIC_RELEASE);
+            return;
+        }
     }
     mouse_event_t ev;
     for (int i = 0; i < 32; i++) {
         if (!mouse_poll(&ev)) break;
     }
+    __atomic_store_n(&mouse_drain_busy, 0, __ATOMIC_RELEASE);
 }
 
 int mouse_poll(mouse_event_t *ev) {

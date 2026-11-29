@@ -677,39 +677,94 @@ int graphics_init(void *mbi) {
 // Console output functions
 // ============================================================
 
-static volatile uint32_t g_console_lock;
-static volatile int32_t g_console_owner;
-static uint32_t g_console_depth;
+/* 控制台是全局单实例：flanterm 的 grid/cursor 状态和 COM1 都不允许两个核
+ * 同时写。SMP 下这里真出过两类事故，所以锁做了四处加固：
+ *
+ *  1. 持有者标记 = "核号 + 1"，**核号查不到时记 0**（0 永不匹配持有者）。
+ *     旧实现直接把 smp_cpu_index() 的 0 兜底当 BSP，于是任一"未注册"的 AP
+ *     都会误判成同核重入、跳过加锁直接输出 —— 这就是串口里
+ *     `[IDLE-WAKE] cpuXBLPOK` 这种半行粘连的来源。
+ *  2. 重入深度按核独立存数组，不再是一个全局计数。旧实现下 A 核重入期间
+ *     B 核会读到 depth>1，从而在自己的 release 里提前不释放锁。
+ *  3. 自旋有上限：超限后放弃等待、直接输出。宁可日志乱一点，也不能让
+ *     一个核攥着锁把整机拖死（实测崩溃后 3 个核全卡在 console 自旋里）。
+ *  4. panic 之后由崩溃核独占控制台，其余核在下次输出时直接静默停机，
+ *     保证 panic 现场能完整落到串口上。
+ */
+#define CONSOLE_MAX_CPUS 16
+/* 约 2000 万次 pause：正常持锁方只是写几行字，远超这个量级说明对方已经
+ * 死了或者被永久阻塞，继续等只会让整机停摆。 */
+#define CONSOLE_SPIN_LIMIT 20000000U
 
+static volatile uint32_t g_console_lock;
+static volatile int32_t g_console_owner = -1;   /* -1 = 无人持有 */
+static volatile uint32_t g_console_depth[CONSOLE_MAX_CPUS + 1];
+static volatile int32_t g_console_panic_owner = -1;
+static volatile int g_console_panicked;
+
+/** 本核在 console 里的身份标记；0 表示"核号未知"，永不匹配持有者。 */
 static int console_cpu_tag(void) {
-    extern int smp_cpu_index(void);
-    return smp_cpu_index() + 1;
+    extern int smp_cpu_index_exact(void);
+    int c = smp_cpu_index_exact();
+    if (c < 0 || c >= CONSOLE_MAX_CPUS) return 0;
+    return c + 1;
+}
+
+/**
+ * @brief 崩溃核接管控制台
+ *
+ * panic 现场最怕"输出写到一半就没下文"：故障核攥着锁去 hlt，别的核全卡在
+ * 自旋里，串口上只剩半行字。所以这里强制夺锁，并把其它核标记为静默。
+ */
+void console_panic_begin(void) {
+    int me = console_cpu_tag();
+    g_console_panic_owner = me;
+    g_console_lock = 1U;
+    g_console_owner = me;
+    if (me > 0) g_console_depth[me] = 1;
+    __sync_synchronize();
+    g_console_panicked = 1;
+}
+
+/** 本核是否应当放弃控制台输出（panic 之后只有崩溃核还能写）。 */
+static int console_output_suppressed(void) {
+    if (!g_console_panicked) return 0;
+    return console_cpu_tag() != g_console_panic_owner;
+}
+
+/** 非崩溃核在 panic 之后彻底停住：继续跑只会继续破坏内核状态。 */
+static void console_halt_forever(void) {
+    __asm__ volatile("cli" ::: "memory");
+    for (;;) __asm__ volatile("hlt");
 }
 
 static uint64_t console_lock_acquire(void) {
     uint64_t flags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
     int me = console_cpu_tag();
-    if (g_console_owner == me) {
-        g_console_depth++;
+    if (me && g_console_owner == me) {
+        g_console_depth[me]++;
         return flags;
     }
+    uint32_t spins = 0;
     while (__sync_lock_test_and_set(&g_console_lock, 1U)) {
+        if (++spins > CONSOLE_SPIN_LIMIT) break;   /* 降级：不再等，直接写 */
         __asm__ volatile("pause");
     }
     g_console_owner = me;
-    g_console_depth = 1;
+    if (me > 0) g_console_depth[me] = 1;
     return flags;
 }
 
 static void console_lock_release(uint64_t flags) {
-    if (g_console_depth > 1) {
-        g_console_depth--;
+    int me = g_console_owner;
+    if (me > 0 && g_console_depth[me] > 1) {
+        g_console_depth[me]--;
         if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
         return;
     }
-    g_console_depth = 0;
-    g_console_owner = 0;
+    if (me > 0) g_console_depth[me] = 0;
+    g_console_owner = -1;
     __sync_lock_release(&g_console_lock);
     if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
 }
@@ -763,6 +818,7 @@ static void console_putchar_unlocked(char c) {
 
 void console_write(const char *str, uint64_t len) {
     if (!g_initialized || !str) return;
+    if (console_output_suppressed()) console_halt_forever();
     uint64_t flags = console_lock_acquire();
     if (g_console_sink) {
         for (uint64_t i = 0; i < len; i++) g_console_sink(str[i]);
@@ -816,6 +872,7 @@ void console_puts(const char *str) {
 
 void console_putchar(char c) {
     if (!g_initialized) return;
+    if (console_output_suppressed()) console_halt_forever();
     uint64_t flags = console_lock_acquire();
     console_putchar_unlocked(c);
     console_lock_release(flags);

@@ -798,8 +798,8 @@ static void idt_set_entry(int vec, uint64_t handler, uint8_t flags) {
 
 // Remap PIC IRQ0-15 → vectors 32-47
 static void pic_remap(void) {
-    uint8_t a1 = io_in8(PIC1_DATA);
-    uint8_t a2 = io_in8(PIC2_DATA);
+    (void)io_in8(PIC1_DATA);
+    (void)io_in8(PIC2_DATA);
 
     io_out8(PIC1_CMD, ICW1_INIT | ICW1_ICW4); io_delay();
     io_out8(PIC2_CMD, ICW1_INIT | ICW1_ICW4); io_delay();
@@ -810,8 +810,10 @@ static void pic_remap(void) {
     io_out8(PIC1_DATA, 0x01);                  io_delay(); // 8086 mode
     io_out8(PIC2_DATA, 0x01);                  io_delay();
 
-    io_out8(PIC1_DATA, a1); // Restore masks
-    io_out8(PIC2_DATA, a2);
+    /* UEFI/OVMF leaves all 8259 PIC IRQs masked (0xFF). Explicitly unmask
+     * IRQ0 (PIT), IRQ1 (PS/2 KBD), and IRQ2 (cascade); IRQ12 is unmasked on demand. */
+    io_out8(PIC1_DATA, 0xF8);
+    io_out8(PIC2_DATA, 0xFF);
 }
 
 static void pic_send_eoi(uint8_t irq) {
@@ -895,6 +897,12 @@ void isr_handler(isr_regs_t *regs) {
         step_trace_left = 24;
         console_puts("[STEP] trace limit reached, stop\n");
         return;
+    }
+
+    if (vec == EXC_PF && !(regs->err_code & PF_P) &&
+        cr2_val >= PAGE_SIZE && cr2_val < 0x0000800000000000ULL) {
+        if (task_handle_demand_fault(cr2_val, regs->err_code) > 0)
+            return;
     }
 
     /* A present user write fault on a writable-before-fork COW mapping is
@@ -1092,6 +1100,20 @@ void isr_handler(isr_regs_t *regs) {
         task_exit();
     }
 
+    /* 崩溃核独占控制台：否则别的核会卡在 console 自旋里，这份现场就
+     * "写到一半没下文"（实测 SMP 下正是如此，串口只剩半行字）。 */
+    {
+        extern void console_panic_begin(void);
+        console_panic_begin();
+    }
+    /* 内核态异常（CPL=0）的栈帧**没有** RSP/SS —— CPU 只在特权级改变时
+     * 才压这两个槽。所以 regs->rsp 读到的是栈上残留值，用它做栈扫描会给出
+     * 根本不可能的地址（实测打印过 rsp=0x8E38），把排查方向带偏。
+     * 真实 RSP = &regs->rip + 24（RIP/CS/RFLAGS 三个 8 字节槽）。 */
+    uint64_t fault_rsp = ((regs->cs & 3) == 3)
+                             ? regs->rsp
+                             : (uint64_t)(uintptr_t)&regs->rip + 24;
+
     console_puts("\n\x1b[31m===== KERNEL PANIC =====\x1b[0m\n");
     /* 先走串口的应急通道：这一份不会被其他核的 console 输出搅乱，
      * 也不会因为 console 内部状态坏了而丢掉关键信息。 */
@@ -1104,7 +1126,7 @@ void isr_handler(isr_regs_t *regs) {
     smp_panic_puts(" rip=");
     smp_panic_hex(regs->rip);
     smp_panic_puts(" rsp=");
-    smp_panic_hex(regs->rsp);
+    smp_panic_hex(fault_rsp);
     smp_panic_puts(" cr2=");
     smp_panic_hex(cr2_val);
     smp_panic_puts("\n");
@@ -1160,8 +1182,8 @@ void isr_handler(isr_regs_t *regs) {
      * (RIP=0x3) 这种"崩在无名地址"的场景只有靠它定位。 */
     if (vec == EXC_UD || vec == EXC_GP || vec == EXC_DE) {
         console_puts("kernel stack scan:\n");
-        for (uint64_t sp = regs->rsp & ~7ULL;
-             sp < (regs->rsp & ~7ULL) + 0x400; sp += 8) {
+        for (uint64_t sp = fault_rsp & ~7ULL;
+             sp < (fault_rsp & ~7ULL) + 0x400; sp += 8) {
             uint64_t v = *(volatile uint64_t *)sp;
             if (v >= 0x1000000ULL && v < 0x1200000ULL) {
                 console_puts("  [0x");
@@ -1223,7 +1245,7 @@ void isr_handler(isr_regs_t *regs) {
          * 坏的（指向数据而不是栈）。把 RSP 附近的原始内存打出来，直接
          * 认出它是哪个结构体。 */
         console_puts("raw stack @[rsp-0x40, rsp+0x40):");
-        uint64_t base = regs->rsp & ~7ULL;
+        uint64_t base = fault_rsp & ~7ULL;
         for (int64_t off = -0x40; off < 0x40; off += 8) {
             if ((off & 0x1F) == 0) console_puts("\n  ");
             uint64_t v = *(volatile uint64_t *)(base + off);
@@ -1235,7 +1257,7 @@ void isr_handler(isr_regs_t *regs) {
     console_puts("RAX=0x"); print_hex64(regs->rax);   console_puts(" RBX=0x"); print_hex64(regs->rbx); console_putchar('\n');
     console_puts("RCX=0x"); print_hex64(regs->rcx);   console_puts(" RDX=0x"); print_hex64(regs->rdx); console_putchar('\n');
     console_puts("RSI=0x"); print_hex64(regs->rsi);   console_puts(" RDI=0x"); print_hex64(regs->rdi); console_putchar('\n');
-    console_puts("RBP=0x"); print_hex64(regs->rbp);   console_puts(" RSP=0x"); print_hex64(regs->rsp); console_putchar('\n');
+    console_puts("RBP=0x"); print_hex64(regs->rbp);   console_puts(" RSP=0x"); print_hex64(fault_rsp); console_putchar('\n');
     console_puts("RIP=0x"); print_hex64(regs->rip);   console_puts(" RFL=0x"); print_hex64(regs->rflags); console_putchar('\n');
     console_puts(" CS=0x"); print_hex16(regs->cs);    console_puts("  SS=0x"); print_hex16(regs->ss);  console_putchar('\n');
 
@@ -1270,10 +1292,7 @@ void irq_handler(isr_regs_t *regs) {
         return;
     }
     if (regs->int_no == IRQ_TLB_SHOOTDOWN) {
-        /* 重载 CR3 = 整表刷新 TLB（页表释放是低频路径，不必按页 invlpg） */
-        uint64_t cr3;
-        __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-        __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+        smp_tlb_poll();
         smp_lapic_eoi();
         return;
     }
@@ -1296,10 +1315,6 @@ void irq_handler(isr_regs_t *regs) {
     if (irq == 0) {
         pic_send_eoi(0);
         g_pit_ticks++;
-        if (g_pit_ticks == 7000 || g_pit_ticks == 7100) {
-            extern void task_dump_smp_diag(void);
-            task_dump_smp_diag();
-        }
         {   /* 排空 PS/2 鼠标原始字节：KDE 会话不调 mouse_poll，
              * 不在这里解析的话 /dev/input/event1 永远没有事件。 */
             extern void mouse_drain_irq(void);

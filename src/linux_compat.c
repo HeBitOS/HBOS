@@ -23,17 +23,19 @@
 #include "fd.h"
 #include "graphics/graphics.h"   /* console_puts/console_putchar：IPC 诊断日志 */
 #include "smp.h"
+#include "net.h"
+#include "net/linux_stack.h"
 #include "sys/stat.h"
 #include "string.h"
 #include "unistd.h"
 
-#define LINUX_EVENT_SLOTS POSIX_MAX_FDS //最多同时管理多少个 eventfd 对象
+#define LINUX_EVENT_SLOTS 512 //最多同时管理多少个 eventfd 对象
 /* 系统级槽位上限。这些表是**全局**的（不是每进程），Chromium 多进程 +
  * 每线程一个 MessagePump 会同时开很多 epoll/timerfd；原值 8 太小，
  * 实测多进程截图时 message_pump_epoll.cc:143 直接
  * FATAL "Too many open files in system (23)"(ENFILE) 崩掉。 */
-#define LINUX_EPOLL_SLOTS 64   //最多同时存在多少个 epoll 实例(每槽约 3KB)
-#define LINUX_EPOLL_WATCHES POSIX_MAX_FDS  //一个 epoll 能管理多少个监听项
+#define LINUX_EPOLL_SLOTS 192   //最多同时存在多少个 epoll 实例(每槽约 3KB)
+#define LINUX_EPOLL_WATCHES 512  //一个 epoll 能管理多少个监听项
 
 #define LINUX_GRND_NONBLOCK 0x0001  
 #define LINUX_GRND_RANDOM   0x0002
@@ -53,6 +55,8 @@
 
 #define LINUX_AF_UNIX 1
 //Linux Unix Domain Socket 的地址族编号
+#define LINUX_AF_NETLINK 16
+#define LINUX_NETLINK_ROUTE 0
 
 
 #define LINUX_SOCK_STREAM 1
@@ -96,9 +100,9 @@
  * 耗尽后 socketpair 返回 ENFILE，子进程的 IPC 通道直接建不起来，现象是
  * "Terminating current process after 15 seconds with no connection"。
  * 每个 slot 约 4.5KB（主要是 receive[4096]），64 个约 276KB。 */
-#define UNIX_SOCKET_SLOTS 128
+#define UNIX_SOCKET_SLOTS 256
 #define UNIX_SOCKET_BUFFER 4096
-#define UNIX_SOCKET_BACKLOG 8
+#define UNIX_SOCKET_BACKLOG LINUX_NET_ACCEPT_QUEUE_CAPACITY
 //HBOS 这套 Unix socket 实现自己的资源上限
 
 #define UNIX_PATH_MAX 108
@@ -154,6 +158,8 @@ typedef struct {
     int used;
     uint32_t refs;
     uint64_t value;
+    uint32_t in_seq;
+    uint32_t out_seq;
     int flags;
 } event_slot_t;
 
@@ -161,10 +167,13 @@ typedef struct {
     int used;
     int fd;
     linux_epoll_event_t event;
-    /* Ready mask observed at the most recent epoll_wait scan.  Used to
-     * detect new edges for EPOLLET watches; level-triggered watches
-     * ignore it. */
+    /* Ready mask and I/O sequence counters observed at the most recent
+     * epoll_wait scan.  Used to detect new edges for EPOLLET watches;
+     * any I/O activity (read/write/recv/send/accept/RX) advances in_seq or
+     * out_seq so an edge that arrived after draining is never suppressed. */
     uint32_t last_mask;
+    uint32_t last_in_seq;
+    uint32_t last_out_seq;
     /* Set after an EPOLLONESHOT watch fired once; the watch stays
      * registered but dormant until EPOLL_CTL_MOD re-arms it. */
     int oneshot_done;
@@ -173,6 +182,7 @@ typedef struct {
 typedef struct {
     int used;
     uint32_t refs;
+    spinlock_t watch_lock;
     epoll_watch_t watches[LINUX_EPOLL_WATCHES];
 } epoll_slot_t;
 
@@ -199,21 +209,22 @@ typedef struct {
     int listening;
     int read_shutdown;
     int write_shutdown;
+    int loopback;
+    uint16_t local_port;
+    uint16_t peer_port;
     uint8_t address[UNIX_PATH_MAX];
     uint16_t address_length;
     uint8_t receive[UNIX_SOCKET_BUFFER];
     uint32_t read_position;
     uint32_t write_position;
     uint32_t receive_count;
-    uint8_t pending[UNIX_SOCKET_BACKLOG];
-    uint8_t pending_read;
-    uint8_t pending_write;
-    uint8_t pending_count;
-    uint8_t backlog;
+    linux_net_accept_queue_t pending;
     unix_rights_message_t rights[UNIX_RIGHTS_QUEUE];
     uint8_t rights_read;
     uint8_t rights_write;
     uint8_t rights_count;
+    uint32_t in_seq;
+    uint32_t out_seq;
 } unix_socket_slot_t;
 
 typedef struct {
@@ -272,8 +283,11 @@ typedef struct {
 } inotify_slot_t;
 
 static event_slot_t event_slots[LINUX_EVENT_SLOTS];
+static spinlock_t event_slot_lock;
 static epoll_slot_t epoll_slots[LINUX_EPOLL_SLOTS];
+static spinlock_t epoll_slot_lock;
 static futex_slot_t futex_slots[LINUX_FUTEX_SLOTS];
+static spinlock_t futex_lock;
 static unix_socket_slot_t unix_socket_slots[UNIX_SOCKET_SLOTS];
 static memfd_slot_t memfd_slots[LINUX_MEMFD_SLOTS];
 /* memfd_create 失败诊断预算（默认开 8 条：Chromium 建 shm 失败时会静默
@@ -332,8 +346,9 @@ static fd_entry_t *compat_fd(task_t *task, int fd) {
 static int compat_fd_alloc(task_t *task, int type, uint32_t slot, int flags) {
     if (!task || !task->fd_table) return compat_set_errno(ESRCH);
     for (int fd = 3; fd < POSIX_MAX_FDS; fd++) {
-        if (task->fd_table->entries[fd].used) continue;
-        memset(&task->fd_table->entries[fd], 0, sizeof(task->fd_table->entries[fd]));
+        if (__atomic_test_and_set(&task->fd_table->entries[fd].used, __ATOMIC_ACQUIRE)) continue;
+        memset((uint8_t *)&task->fd_table->entries[fd] + sizeof(bool), 0,
+               sizeof(task->fd_table->entries[fd]) - sizeof(bool));
         task->fd_table->entries[fd].used = true;
         task->fd_table->entries[fd].type = type;
         task->fd_table->entries[fd].compat_id = slot;
@@ -344,8 +359,366 @@ static int compat_fd_alloc(task_t *task, int type, uint32_t slot, int flags) {
     return compat_set_errno(EMFILE);
 }
 
+#define LINUX_NETLINK_SLOTS 16
+#define LINUX_NETLINK_RX_SIZE 512
+#define NLMSG_ALIGN4(n) (((n) + 3u) & ~3u)
+
+typedef struct {
+    uint32_t length;
+    uint16_t type;
+    uint16_t flags;
+    uint32_t sequence;
+    uint32_t pid;
+} __attribute__((packed)) linux_nlmsghdr_t;
+
+typedef struct {
+    uint16_t length;
+    uint16_t type;
+} __attribute__((packed)) linux_rtattr_t;
+
+typedef struct {
+    uint8_t family;
+    uint8_t pad;
+    uint16_t type;
+    int32_t index;
+    uint32_t flags;
+    uint32_t change;
+} __attribute__((packed)) linux_ifinfomsg_t;
+
+typedef struct {
+    uint8_t family;
+    uint8_t prefix_length;
+    uint8_t flags;
+    uint8_t scope;
+    uint32_t index;
+} __attribute__((packed)) linux_ifaddrmsg_t;
+
+typedef struct {
+    uint16_t family;
+    uint16_t pad;
+    uint32_t pid;
+    uint32_t groups;
+} __attribute__((packed)) linux_sockaddr_nl_t;
+
+typedef struct {
+    uint32_t used;
+    uint32_t refs;
+    uint32_t port_id;
+    uint32_t response_length;
+    uint8_t response[LINUX_NETLINK_RX_SIZE];
+} linux_netlink_slot_t;
+
+static linux_netlink_slot_t linux_netlink_slots[LINUX_NETLINK_SLOTS];
+
+static linux_netlink_slot_t *netlink_slot_for_fd(int fd) {
+    fd_entry_t *entry = compat_fd(compat_task(), fd);
+    if (!entry || entry->type != FD_NETLINK ||
+        entry->compat_id >= LINUX_NETLINK_SLOTS)
+        return NULL;
+    linux_netlink_slot_t *slot = &linux_netlink_slots[entry->compat_id];
+    return __atomic_load_n(&slot->used, __ATOMIC_ACQUIRE) ? slot : NULL;
+}
+
+int linux_compat_netlink_is(int fd) {
+    return netlink_slot_for_fd(fd) != NULL;
+}
+
+int linux_compat_netlink_socket(int type, int protocol) {
+    const int type_mask = 0x0f;
+    const int nonblock = 0x800;
+    const int cloexec = 0x80000;
+    int base_type = type & type_mask;
+    if (protocol != LINUX_NETLINK_ROUTE ||
+        (base_type != 2 && base_type != 3) ||
+        (type & ~(type_mask | nonblock | cloexec)))
+        return compat_set_errno(protocol != LINUX_NETLINK_ROUTE ?
+                                EPROTONOSUPPORT : EINVAL);
+
+    for (uint32_t i = 0; i < LINUX_NETLINK_SLOTS; i++) {
+        uint32_t expected = 0;
+        if (!__atomic_compare_exchange_n(&linux_netlink_slots[i].used,
+                                         &expected, 1, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
+        linux_netlink_slot_t *slot = &linux_netlink_slots[i];
+        memset((uint8_t *)slot + sizeof(slot->used), 0,
+               sizeof(*slot) - sizeof(slot->used));
+        slot->refs = 1;
+        slot->port_id = task_get_process_id();
+        int fd = compat_fd_alloc(compat_task(), FD_NETLINK, i,
+            O_RDWR | ((type & nonblock) ? O_NONBLOCK : 0) |
+            ((type & cloexec) ? O_CLOEXEC : 0));
+        if (fd < 0) {
+            memset(slot, 0, sizeof(*slot));
+            return -1;
+        }
+        return fd;
+    }
+    console_puts("[COMPAT-FULL] netlink_slots\n");
+    return compat_set_errno(ENFILE);
+}
+
+static void netlink_slot_release(uint32_t index) {
+    if (index >= LINUX_NETLINK_SLOTS) return;
+    linux_netlink_slot_t *slot = &linux_netlink_slots[index];
+    if (slot->refs && --slot->refs == 0)
+        memset(slot, 0, sizeof(*slot));
+}
+
+int linux_compat_netlink_bind(int fd, const void *address, size_t length) {
+    linux_netlink_slot_t *slot = netlink_slot_for_fd(fd);
+    if (!slot) return compat_set_errno(ENOTSOCK);
+    if (!address || length < sizeof(linux_sockaddr_nl_t))
+        return compat_set_errno(EINVAL);
+    const linux_sockaddr_nl_t *name = address;
+    if (name->family != LINUX_AF_NETLINK)
+        return compat_set_errno(EINVAL);
+    slot->port_id = name->pid ? name->pid : task_get_process_id();
+    return 0;
+}
+
+int linux_compat_netlink_name(int fd, void *address, uint32_t *length) {
+    linux_netlink_slot_t *slot = netlink_slot_for_fd(fd);
+    if (!slot) return compat_set_errno(ENOTSOCK);
+    if (!length) return compat_set_errno(EFAULT);
+    uint32_t capacity = *length;
+    *length = sizeof(linux_sockaddr_nl_t);
+    if (!address) return 0;
+    if (capacity < sizeof(linux_sockaddr_nl_t))
+        return compat_set_errno(EINVAL);
+    linux_sockaddr_nl_t name = {
+        .family = LINUX_AF_NETLINK,
+        .pad = 0,
+        .pid = slot->port_id,
+        .groups = 0,
+    };
+    memcpy(address, &name, sizeof(name));
+    return 0;
+}
+
+static int netlink_attr(uint8_t *message, size_t capacity, size_t *length,
+                        uint16_t type, const void *data, size_t data_length) {
+    size_t raw = sizeof(linux_rtattr_t) + data_length;
+    size_t aligned = NLMSG_ALIGN4(raw);
+    if (*length > capacity || aligned > capacity - *length) return -1;
+    linux_rtattr_t attr = {.length = (uint16_t)raw, .type = type};
+    memcpy(message + *length, &attr, sizeof(attr));
+    if (data_length) memcpy(message + *length + sizeof(attr), data, data_length);
+    if (aligned > raw) memset(message + *length + raw, 0, aligned - raw);
+    *length += aligned;
+    return 0;
+}
+
+static int netlink_append_message(linux_netlink_slot_t *slot,
+                                  const uint8_t *message, size_t length) {
+    size_t aligned = NLMSG_ALIGN4(length);
+    if (aligned > sizeof(slot->response) - slot->response_length) return -1;
+    memcpy(slot->response + slot->response_length, message, length);
+    if (aligned > length)
+        memset(slot->response + slot->response_length + length, 0,
+               aligned - length);
+    slot->response_length += (uint32_t)aligned;
+    return 0;
+}
+
+static int netlink_reply_header(linux_netlink_slot_t *slot, uint8_t *message,
+                                size_t capacity, uint16_t type,
+                                uint32_t sequence, size_t payload_length,
+                                size_t *message_length) {
+    size_t length = sizeof(linux_nlmsghdr_t) + payload_length;
+    if (length > capacity) return -1;
+    linux_nlmsghdr_t header = {
+        .length = (uint32_t)length,
+        .type = type,
+        .flags = 0x02, /* NLM_F_MULTI */
+        .sequence = sequence,
+        .pid = slot->port_id,
+    };
+    memcpy(message, &header, sizeof(header));
+    *message_length = length;
+    return 0;
+}
+
+static int netlink_make_done(linux_netlink_slot_t *slot, uint32_t sequence) {
+    uint8_t message[sizeof(linux_nlmsghdr_t) + sizeof(int32_t)] = {0};
+    size_t length;
+    if (netlink_reply_header(slot, message, sizeof(message), 3, sequence,
+                             sizeof(int32_t), &length) < 0)
+        return -1;
+    int32_t status = 0;
+    memcpy(message + sizeof(linux_nlmsghdr_t), &status, sizeof(status));
+    return netlink_append_message(slot, message, length);
+}
+
+static void netlink_make_loopback_link(linux_netlink_slot_t *slot,
+                                       uint32_t sequence) {
+    uint8_t message[192] = {0};
+    linux_ifinfomsg_t info = {
+        .family = 0,
+        .pad = 0,
+        .type = 772, /* ARPHRD_LOOPBACK */
+        .index = 1,
+        .flags = 0x1u | 0x8u | 0x40u, /* IFF_UP | IFF_LOOPBACK | IFF_RUNNING */
+        .change = 0,
+    };
+    size_t length;
+    if (netlink_reply_header(slot, message, sizeof(message), 16, sequence,
+                             sizeof(info), &length) < 0)
+        return;
+    memcpy(message + sizeof(linux_nlmsghdr_t), &info, sizeof(info));
+    uint8_t zero_mac[6] = {0};
+    if (netlink_attr(message, sizeof(message), &length, 3, "lo", 3) < 0 ||
+        netlink_attr(message, sizeof(message), &length, 1, zero_mac, 6) < 0)
+        return;
+    ((linux_nlmsghdr_t *)message)->length = (uint32_t)length;
+    (void)netlink_append_message(slot, message, length);
+}
+
+static int netlink_make_link(linux_netlink_slot_t *slot, uint32_t sequence) {
+    netlink_make_loopback_link(slot, sequence);
+    const net_device_t *device = net_primary();
+    if (!device || !device->present) return 0;
+    uint8_t message[192] = {0};
+    linux_ifinfomsg_t info = {
+        .family = 0,
+        .pad = 0,
+        .type = 1, /* ARPHRD_ETHER */
+        .index = 2,
+        .flags = 0x1u | 0x2u | 0x40u | 0x1000u,
+        .change = 0,
+    };
+    size_t length;
+    if (netlink_reply_header(slot, message, sizeof(message), 16, sequence,
+                             sizeof(info), &length) < 0)
+        return -1;
+    memcpy(message + sizeof(linux_nlmsghdr_t), &info, sizeof(info));
+    if (netlink_attr(message, sizeof(message), &length, 3, "eth0", 5) < 0 ||
+        netlink_attr(message, sizeof(message), &length, 1, device->mac, 6) < 0)
+        return -1;
+    ((linux_nlmsghdr_t *)message)->length = (uint32_t)length;
+    return netlink_append_message(slot, message, length);
+}
+
+static uint8_t netlink_prefix_length(uint32_t network_mask) {
+    uint32_t mask = __builtin_bswap32(network_mask);
+    uint8_t prefix = 0;
+    while (prefix < 32 && (mask & (0x80000000u >> prefix))) prefix++;
+    return prefix;
+}
+
+static void netlink_make_loopback_address(linux_netlink_slot_t *slot,
+                                          uint32_t sequence) {
+    uint8_t message[192] = {0};
+    linux_ifaddrmsg_t info = {
+        .family = 2, /* AF_INET */
+        .prefix_length = 8,
+        .flags = 0x80, /* IFA_F_PERMANENT */
+        .scope = 254,  /* RT_SCOPE_HOST */
+        .index = 1,
+    };
+    size_t length;
+    if (netlink_reply_header(slot, message, sizeof(message), 20, sequence,
+                             sizeof(info), &length) < 0)
+        return;
+    memcpy(message + sizeof(linux_nlmsghdr_t), &info, sizeof(info));
+    uint32_t lo_ip = 0x0100007fU; /* 127.0.0.1 in network byte order */
+    if (netlink_attr(message, sizeof(message), &length, 1, &lo_ip, 4) < 0 ||
+        netlink_attr(message, sizeof(message), &length, 2, &lo_ip, 4) < 0 ||
+        netlink_attr(message, sizeof(message), &length, 3, "lo", 3) < 0)
+        return;
+    ((linux_nlmsghdr_t *)message)->length = (uint32_t)length;
+    (void)netlink_append_message(slot, message, length);
+}
+
+static int netlink_make_address(linux_netlink_slot_t *slot,
+                                uint32_t sequence) {
+    netlink_make_loopback_address(slot, sequence);
+    const net_device_t *device = net_primary();
+    if (!device || !device->present || !device->ip) return 0;
+    uint8_t message[192] = {0};
+    linux_ifaddrmsg_t info = {
+        .family = 2, /* AF_INET */
+        .prefix_length = netlink_prefix_length(device->netmask),
+        .flags = 0,
+        .scope = 0,
+        .index = 2,
+    };
+    size_t length;
+    if (netlink_reply_header(slot, message, sizeof(message), 20, sequence,
+                             sizeof(info), &length) < 0)
+        return -1;
+    memcpy(message + sizeof(linux_nlmsghdr_t), &info, sizeof(info));
+    uint32_t broadcast = device->ip | ~device->netmask;
+    if (netlink_attr(message, sizeof(message), &length, 1, &device->ip, 4) < 0 ||
+        netlink_attr(message, sizeof(message), &length, 2, &device->ip, 4) < 0 ||
+        netlink_attr(message, sizeof(message), &length, 4, &broadcast, 4) < 0 ||
+        netlink_attr(message, sizeof(message), &length, 3, "eth0", 5) < 0)
+        return -1;
+    ((linux_nlmsghdr_t *)message)->length = (uint32_t)length;
+    return netlink_append_message(slot, message, length);
+}
+
+long linux_compat_netlink_sendto(int fd, const void *buffer, size_t count,
+                                 int flags, const void *address,
+                                 size_t address_length) {
+    (void)flags;
+    linux_netlink_slot_t *slot = netlink_slot_for_fd(fd);
+    if (!slot) return -ENOTSOCK;
+    if (!buffer || count < sizeof(linux_nlmsghdr_t)) return -EFAULT;
+    if (address) {
+        if (address_length < sizeof(linux_sockaddr_nl_t)) return -EINVAL;
+        const linux_sockaddr_nl_t *peer = address;
+        if (peer->family != LINUX_AF_NETLINK || peer->pid || peer->groups)
+            return -ECONNREFUSED;
+    }
+    const linux_nlmsghdr_t *request = buffer;
+    if (request->length < sizeof(*request) || request->length > count)
+        return -EINVAL;
+    slot->response_length = 0;
+    int status;
+    switch (request->type) {
+        case 18: /* RTM_GETLINK */
+            status = netlink_make_link(slot, request->sequence);
+            break;
+        case 22: /* RTM_GETADDR */
+            status = netlink_make_address(slot, request->sequence);
+            break;
+        default:
+            return -EOPNOTSUPP;
+    }
+    if (status < 0 || netlink_make_done(slot, request->sequence) < 0)
+        return -EMSGSIZE;
+    return (long)count;
+}
+
+long linux_compat_netlink_recvfrom(int fd, void *buffer, size_t count,
+                                   int flags, void *address,
+                                   uint32_t *address_length) {
+    linux_netlink_slot_t *slot = netlink_slot_for_fd(fd);
+    if (!slot) return -ENOTSOCK;
+    if (!buffer && count) return -EFAULT;
+    if (!slot->response_length) return -EAGAIN;
+    uint32_t take = slot->response_length;
+    if (take > count) take = (uint32_t)count;
+    memcpy(buffer, slot->response, take);
+    if (address_length) {
+        uint32_t capacity = *address_length;
+        *address_length = sizeof(linux_sockaddr_nl_t);
+        if (address && capacity >= sizeof(linux_sockaddr_nl_t)) {
+            linux_sockaddr_nl_t peer = {
+                .family = LINUX_AF_NETLINK, .pad = 0, .pid = 0, .groups = 0
+            };
+            memcpy(address, &peer, sizeof(peer));
+        }
+    }
+    uint32_t full = slot->response_length;
+    if (!(flags & 0x02)) slot->response_length = 0; /* MSG_PEEK */
+    if (full > count && (flags & 0x20)) return (long)full; /* MSG_TRUNC */
+    return (long)take;
+}
+
 /* ── timerfd：Chromium MessagePump 定时器依赖 ── */
-#define LINUX_TIMERFD_SLOTS 64
+#define LINUX_TIMERFD_SLOTS 256
 #define LINUX_TFD_NONBLOCK     0x800
 #define LINUX_TFD_CLOEXEC      0x80000
 #define LINUX_TFD_TIMER_ABSTIME 1
@@ -392,6 +765,7 @@ int linux_compat_timerfd_create(int clockid, int flags) {
         if (fd < 0) memset(&timerfd_slots[i], 0, sizeof(timerfd_slots[i]));
         return fd;
     }
+    console_puts("[COMPAT-FULL] timerfd_slots\n");
     return compat_set_errno(ENFILE);
 }
 
@@ -564,7 +938,7 @@ static event_slot_t *event_for_fd(task_t *task, int fd) {
         entry->compat_id >= LINUX_EVENT_SLOTS)
         return NULL;
     event_slot_t *slot = &event_slots[entry->compat_id];
-    return slot->used ? slot : NULL;
+    return __atomic_load_n(&slot->used, __ATOMIC_ACQUIRE) ? slot : NULL;
 }
 
 static epoll_slot_t *epoll_for_fd(task_t *task, int fd) {
@@ -573,7 +947,47 @@ static epoll_slot_t *epoll_for_fd(task_t *task, int fd) {
         entry->compat_id >= LINUX_EPOLL_SLOTS)
         return NULL;
     epoll_slot_t *slot = &epoll_slots[entry->compat_id];
-    return slot->used ? slot : NULL;
+    return __atomic_load_n(&slot->used, __ATOMIC_ACQUIRE) ? slot : NULL;
+}
+
+static int epoll_watch_snapshot(epoll_slot_t *slot, int index,
+                                epoll_watch_t *snapshot) {
+    if (!slot || !snapshot || index < 0 || index >= LINUX_EPOLL_WATCHES)
+        return 0;
+    spinlock_acquire(&slot->watch_lock);
+    *snapshot = slot->watches[index];
+    spinlock_release(&slot->watch_lock);
+    return snapshot->used;
+}
+
+static void epoll_watch_observe(epoll_slot_t *slot, int fd, uint32_t mask,
+                                uint32_t in_seq, uint32_t out_seq,
+                                int oneshot_done) {
+    if (!slot) return;
+    spinlock_acquire(&slot->watch_lock);
+    for (int i = 0; i < LINUX_EPOLL_WATCHES; i++) {
+        epoll_watch_t *watch = &slot->watches[i];
+        if (!watch->used || watch->fd != fd) continue;
+        watch->last_mask = mask;
+        watch->last_in_seq = in_seq;
+        watch->last_out_seq = out_seq;
+        if (oneshot_done) watch->oneshot_done = 1;
+        break;
+    }
+    spinlock_release(&slot->watch_lock);
+}
+
+static uint32_t epoll_edge_filter(uint32_t result, const epoll_watch_t *watch,
+                                  uint32_t in_seq, uint32_t out_seq) {
+    if (!(watch->event.events & LINUX_EPOLLET))
+        return result;
+    uint32_t suppress = watch->last_mask;
+    if (in_seq != watch->last_in_seq)
+        suppress &= ~LINUX_POLLIN;
+    if (out_seq != watch->last_out_seq)
+        suppress &= ~LINUX_POLLOUT;
+    return (result & ~suppress) |
+           (result & (LINUX_POLLERR | LINUX_POLLHUP));
 }
 
 static unix_socket_slot_t *unix_for_fd(task_t *task, int fd) {
@@ -584,6 +998,8 @@ static unix_socket_slot_t *unix_for_fd(task_t *task, int fd) {
     unix_socket_slot_t *slot = &unix_socket_slots[entry->compat_id];
     return slot->used ? slot : NULL;
 }
+
+static void loopback_sockaddr(uint8_t address[16], uint16_t port);
 
 static memfd_slot_t *memfd_for_fd(task_t *task, int fd) {
     fd_entry_t *entry = compat_fd(task, fd);
@@ -739,21 +1155,30 @@ static void memfd_maybe_reset(memfd_slot_t *slot) {
 static void unix_slot_reset(unix_socket_slot_t *slot);
 
 static int compat_entry_retain(const fd_entry_t *entry) {
+    if (entry && entry->used && entry->type == FD_UDP) return net_udp_retain((int)entry->compat_id);
     if (!entry || !entry->used) return compat_set_errno(EBADF);
     if (entry->type == FD_EVENT &&
         entry->compat_id < LINUX_EVENT_SLOTS) {
+        spinlock_acquire(&event_slot_lock);
         event_slot_t *slot = &event_slots[entry->compat_id];
-        if (!slot->used || slot->refs == UINT32_MAX)
+        if (!slot->used || slot->refs == UINT32_MAX) {
+            spinlock_release(&event_slot_lock);
             return compat_set_errno(EBADF);
+        }
         slot->refs++;
+        spinlock_release(&event_slot_lock);
         return 0;
     }
     if (entry->type == FD_EPOLL &&
         entry->compat_id < LINUX_EPOLL_SLOTS) {
+        spinlock_acquire(&epoll_slot_lock);
         epoll_slot_t *slot = &epoll_slots[entry->compat_id];
-        if (!slot->used || slot->refs == UINT32_MAX)
+        if (!slot->used || slot->refs == UINT32_MAX) {
+            spinlock_release(&epoll_slot_lock);
             return compat_set_errno(EBADF);
+        }
         slot->refs++;
+        spinlock_release(&epoll_slot_lock);
         return 0;
     }
     if (entry->type == FD_UNIX &&
@@ -781,7 +1206,9 @@ static int compat_entry_retain(const fd_entry_t *entry) {
         return 0;
     }
     if (entry->type == FD_PIPE && entry->pipe) {
-        entry->pipe->ref_count++;
+        __atomic_add_fetch(&entry->pipe->ref_count, 1, __ATOMIC_ACQ_REL);
+        if ((entry->flags & O_ACCMODE) != O_RDONLY)
+            __atomic_add_fetch(&entry->pipe->write_refs, 1, __ATOMIC_ACQ_REL);
         return 0;
     }
     if (entry->type == FD_FILE) {
@@ -791,17 +1218,22 @@ static int compat_entry_retain(const fd_entry_t *entry) {
 }
 
 static void compat_entry_release(const fd_entry_t *entry) {
+    if (entry && entry->used && entry->type == FD_UDP) { net_udp_close((int)entry->compat_id); return; }
     if (!entry || !entry->used) return;
     if (entry->type == FD_EVENT &&
         entry->compat_id < LINUX_EVENT_SLOTS) {
+        spinlock_acquire(&event_slot_lock);
         event_slot_t *slot = &event_slots[entry->compat_id];
         if (slot->used && slot->refs && --slot->refs == 0)
             memset(slot, 0, sizeof(*slot));
+        spinlock_release(&event_slot_lock);
     } else if (entry->type == FD_EPOLL &&
                entry->compat_id < LINUX_EPOLL_SLOTS) {
+        spinlock_acquire(&epoll_slot_lock);
         epoll_slot_t *slot = &epoll_slots[entry->compat_id];
         if (slot->used && slot->refs && --slot->refs == 0)
             memset(slot, 0, sizeof(*slot));
+        spinlock_release(&epoll_slot_lock);
     } else if (entry->type == FD_UNIX &&
                entry->compat_id < UNIX_SOCKET_SLOTS) {
         unix_socket_slot_t *slot = &unix_socket_slots[entry->compat_id];
@@ -827,7 +1259,13 @@ static void compat_entry_release(const fd_entry_t *entry) {
         if (slot->used && slot->refs && --slot->refs == 0)
             memset(slot, 0, sizeof(*slot));
     } else if (entry->type == FD_PIPE && entry->pipe) {
-        if (--entry->pipe->ref_count <= 0) kfree(entry->pipe);
+        pipe_t *p = entry->pipe;
+        if ((entry->flags & O_ACCMODE) != O_RDONLY) {
+            if (__atomic_sub_fetch(&p->write_refs, 1, __ATOMIC_ACQ_REL) <= 0)
+                __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+        }
+        if (__atomic_sub_fetch(&p->ref_count, 1, __ATOMIC_ACQ_REL) <= 0)
+            kfree(p);
     }
 }
 
@@ -981,10 +1419,103 @@ static int unix_slot_index(unix_socket_slot_t *slot) {
     return slot ? (int)(slot - unix_socket_slots) : -1;
 }
 
+static int loopback_debug_budget = 48;
+static uint32_t bili_listener_diag_budget = 40;
+static spinlock_t loopback_debug_lock;
+static void loopback_debug_text(char *line, uint32_t *length,
+                                const char *text) {
+    while (*text) line[(*length)++] = *text++;
+}
+
+static void loopback_debug_udec(char *line, uint32_t *length,
+                                uint32_t value) {
+    char digits[10];
+    uint32_t count = 0;
+    do {
+        digits[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    while (count) line[(*length)++] = digits[--count];
+}
+
+static void loopback_debug(const char *event, int fd, int detail,
+                           uint16_t local_port, uint16_t peer_port) {
+    if (local_port != 443 && peer_port != 443 &&
+        local_port != 3031 && peer_port != 3031) return;
+    spinlock_acquire(&loopback_debug_lock);
+    if (loopback_debug_budget <= 0) {
+        spinlock_release(&loopback_debug_lock);
+        return;
+    }
+    loopback_debug_budget--;
+    char line[192];
+    uint32_t length = 0;
+    loopback_debug_text(line, &length, "[LOOPBACK] ");
+    loopback_debug_text(line, &length, event);
+    loopback_debug_text(line, &length, " pid=");
+    loopback_debug_udec(line, &length, task_get_process_id());
+    loopback_debug_text(line, &length, " tid=");
+    loopback_debug_udec(line, &length, task_get_id());
+    loopback_debug_text(line, &length, " cpu=");
+    loopback_debug_udec(line, &length, (uint32_t)smp_cpu_index());
+    loopback_debug_text(line, &length, " local=");
+    loopback_debug_udec(line, &length, local_port);
+    loopback_debug_text(line, &length, " peer=");
+    loopback_debug_udec(line, &length, peer_port);
+    loopback_debug_text(line, &length, " fd=");
+    loopback_debug_udec(line, &length, (uint32_t)fd);
+    loopback_debug_text(line, &length, " value=");
+    loopback_debug_udec(line, &length, (uint32_t)detail);
+    line[length++] = '\n';
+    console_write(line, length);
+    spinlock_release(&loopback_debug_lock);
+}
+
+static void bili_listener_debug(const char *event, int epfd, int fd,
+                                int detail, uint32_t pending,
+                                uint32_t mask, uint16_t local_port,
+                                uint16_t peer_port) {
+    if (local_port != 443 && peer_port != 443) return;
+    spinlock_acquire(&loopback_debug_lock);
+    if (!bili_listener_diag_budget) {
+        spinlock_release(&loopback_debug_lock);
+        return;
+    }
+    bili_listener_diag_budget--;
+    char line[224];
+    uint32_t length = 0;
+    loopback_debug_text(line, &length, "[BILI_443] event=");
+    loopback_debug_text(line, &length, event);
+    loopback_debug_text(line, &length, " pid=");
+    loopback_debug_udec(line, &length, task_get_process_id());
+    loopback_debug_text(line, &length, " tid=");
+    loopback_debug_udec(line, &length, task_get_id());
+    loopback_debug_text(line, &length, " cpu=");
+    loopback_debug_udec(line, &length, (uint32_t)smp_cpu_index());
+    loopback_debug_text(line, &length, " epfd=");
+    loopback_debug_udec(line, &length, (uint32_t)epfd);
+    loopback_debug_text(line, &length, " fd=");
+    loopback_debug_udec(line, &length, (uint32_t)fd);
+    loopback_debug_text(line, &length, " detail=");
+    loopback_debug_udec(line, &length, (uint32_t)detail);
+    loopback_debug_text(line, &length, " pending=");
+    loopback_debug_udec(line, &length, pending);
+    loopback_debug_text(line, &length, " mask=");
+    loopback_debug_udec(line, &length, mask);
+    loopback_debug_text(line, &length, " local=");
+    loopback_debug_udec(line, &length, local_port);
+    loopback_debug_text(line, &length, " peer=");
+    loopback_debug_udec(line, &length, peer_port);
+    line[length++] = '\n';
+    console_write(line, length);
+    spinlock_release(&loopback_debug_lock);
+}
+
 static unix_socket_slot_t *unix_slot_alloc(int type, int flags) {
     for (int i = 0; i < UNIX_SOCKET_SLOTS; i++) {
         if (unix_socket_slots[i].used) continue;
         memset(&unix_socket_slots[i], 0, sizeof(unix_socket_slots[i]));
+        linux_net_accept_queue_init(&unix_socket_slots[i].pending);
         unix_socket_slots[i].used = 1;
         unix_socket_slots[i].type = type;
         unix_socket_slots[i].flags = flags;
@@ -992,6 +1523,7 @@ static unix_socket_slot_t *unix_slot_alloc(int type, int flags) {
         unix_socket_slots[i].peer = -1;
         return &unix_socket_slots[i];
     }
+    console_puts("[COMPAT-FULL] unix_socket_slots\n");
     return NULL;
 }
 
@@ -1011,16 +1543,15 @@ static void unix_slot_reset(unix_socket_slot_t *slot) {
     }
     if (slot->peer >= 0 && slot->peer < UNIX_SOCKET_SLOTS) {
         unix_socket_slot_t *peer = &unix_socket_slots[slot->peer];
-        if (peer->used && peer->peer == index) peer->peer = -1;
+        if (peer->used && peer->peer == index) {
+            peer->peer = -1;
+            __atomic_fetch_add(&peer->in_seq, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&peer->out_seq, 1, __ATOMIC_RELEASE);
+        }
     }
-    while (slot->pending_count) {
-        int pending = slot->pending[slot->pending_read];
-        slot->pending_read =
-            (uint8_t)((slot->pending_read + 1) % UNIX_SOCKET_BACKLOG);
-        slot->pending_count--;
-        if (pending >= 0 && pending < UNIX_SOCKET_SLOTS)
-            unix_slot_reset(&unix_socket_slots[pending]);
-    }
+    uint8_t pending;
+    while (linux_net_accept_queue_pop(&slot->pending, &pending) == 0)
+        unix_slot_reset(&unix_socket_slots[pending]);
     while (slot->rights_count) {
         unix_rights_message_t *message =
             &slot->rights[slot->rights_read];
@@ -1094,7 +1625,32 @@ static int unix_address_export(const unix_socket_slot_t *slot,
     return 0;
 }
 
-static uint32_t fd_ready_mask(task_t *task, int fd) {
+static void fd_io_seq(task_t *task, int fd, uint32_t *in_seq, uint32_t *out_seq) {
+    *in_seq = 0;
+    *out_seq = 0;
+    fd_entry_t *entry = compat_fd(task, fd);
+    if (!entry) return;
+    if (entry->type == FD_EVENT) {
+        event_slot_t *slot = event_for_fd(task, fd);
+        if (slot) {
+            *in_seq = __atomic_load_n(&slot->in_seq, __ATOMIC_ACQUIRE);
+            *out_seq = __atomic_load_n(&slot->out_seq, __ATOMIC_ACQUIRE);
+        }
+    } else if (entry->type == FD_UNIX) {
+        unix_socket_slot_t *slot = unix_for_fd(task, fd);
+        if (slot) {
+            *in_seq = __atomic_load_n(&slot->in_seq, __ATOMIC_ACQUIRE);
+            *out_seq = __atomic_load_n(&slot->out_seq, __ATOMIC_ACQUIRE);
+        }
+    } else if (entry->type == FD_PIPE && entry->pipe) {
+        *in_seq = __atomic_load_n(&entry->pipe->in_seq, __ATOMIC_ACQUIRE);
+        *out_seq = __atomic_load_n(&entry->pipe->out_seq, __ATOMIC_ACQUIRE);
+    } else if (entry->type == FD_SOCKET && entry->node) {
+        net_tcp_io_seq((const net_tcp_conn_t *)entry->node, in_seq, out_seq);
+    }
+}
+
+static uint32_t fd_ready_mask_depth(task_t *task, int fd, uint32_t depth) {
     /* fd 0/1/2 曾经直接短路返回"永远可读/可写"。
      * dup2 修好之后（见 syscall.c 里 HBOS_SYS_DUP2 的注释），这三个号
      * 真的会指向 pty slave 了，短路就变成错的：bash 的 readline 在
@@ -1115,8 +1671,15 @@ static uint32_t fd_ready_mask(task_t *task, int fd) {
         event_slot_t *slot = event_for_fd(task, fd);
         if (!slot) return LINUX_POLLERR;
         uint32_t ready = LINUX_POLLOUT;
-        if (slot->value) ready |= LINUX_POLLIN;
+        if (__atomic_load_n(&slot->value, __ATOMIC_ACQUIRE))
+            ready |= LINUX_POLLIN;
         return ready;
+    }
+
+    if (entry->type == FD_PIDFD) {
+        const task_t *target = task_get_by_id(entry->compat_id);
+        return !target || target->state == TASK_TERMINATED ?
+            LINUX_POLLIN : 0;
     }
 
     if (entry->type == FD_PIPE && entry->pipe) {
@@ -1131,7 +1694,27 @@ static uint32_t fd_ready_mask(task_t *task, int fd) {
         return ready;
     }
 
-    if (entry->type == FD_EPOLL) return LINUX_POLLIN;
+    if (entry->type == FD_EPOLL) {
+        if (depth >= 5) return 0;
+        epoll_slot_t *slot = epoll_for_fd(task, fd);
+        if (!slot) return LINUX_POLLERR;
+        for (int i = 0; i < LINUX_EPOLL_WATCHES; i++) {
+            epoll_watch_t watch;
+            if (!epoll_watch_snapshot(slot, i, &watch)) continue;
+            if (watch.oneshot_done) continue;
+            uint32_t in_seq = 0, out_seq = 0;
+            fd_io_seq(task, watch.fd, &in_seq, &out_seq);
+            uint32_t child_mask = fd_ready_mask_depth(task, watch.fd,
+                                                       depth + 1);
+            uint32_t child_result = child_mask &
+                (watch.event.events | LINUX_POLLERR | LINUX_POLLHUP);
+            child_result = epoll_edge_filter(child_result, &watch,
+                                             in_seq, out_seq);
+            if (child_result)
+                return LINUX_POLLIN;
+        }
+        return 0;
+    }
 
     if (entry->type == FD_TIMER) {
         timerfd_slot_t *slot = timerfd_for_fd(task, fd);
@@ -1145,6 +1728,13 @@ static uint32_t fd_ready_mask(task_t *task, int fd) {
         return signalfd_ready(slot) ? LINUX_POLLIN : 0;
     }
 
+    if (entry->type == FD_NETLINK) {
+        linux_netlink_slot_t *slot = netlink_slot_for_fd(fd);
+        if (!slot) return LINUX_POLLERR;
+        return LINUX_POLLOUT |
+            (slot->response_length ? LINUX_POLLIN : 0);
+    }
+
     if (entry->type == FD_INOTIFY) {
         inotify_slot_t *slot = inotify_for_fd(task, fd);
         if (!slot) return LINUX_POLLERR;
@@ -1155,8 +1745,15 @@ static uint32_t fd_ready_mask(task_t *task, int fd) {
     if (entry->type == FD_UNIX) {
         unix_socket_slot_t *slot = unix_for_fd(task, fd);
         if (!slot) return LINUX_POLLERR;
-        if (slot->listening)
-            return slot->pending_count ? LINUX_POLLIN : 0;
+        if (slot->listening) {
+            uint32_t pending = linux_net_accept_queue_count(&slot->pending);
+            if (slot->loopback && slot->local_port == 443)
+                bili_listener_debug("ready-mask", -1, fd,
+                                    (int)pending, pending,
+                                    pending ? LINUX_POLLIN : 0,
+                                    slot->local_port, slot->peer_port);
+            return pending ? LINUX_POLLIN : 0;
+        }
         uint32_t ready = slot->receive_count ? LINUX_POLLIN : 0;
         if (slot->peer < 0 ||
             slot->peer >= UNIX_SOCKET_SLOTS ||
@@ -1170,16 +1767,21 @@ static uint32_t fd_ready_mask(task_t *task, int fd) {
         return ready;
     }
 
+    if (entry->type == FD_UDP) {
+        int ready = net_udp_ready((int)entry->compat_id);
+        return ready < 0 ? LINUX_POLLERR : LINUX_POLLOUT | (ready ? LINUX_POLLIN : 0);
+    }
+
     if (entry->type == FD_SOCKET) {
         /* AF_INET：真实非消费式就绪（net.c 多连接 TCP 槽状态）。
-         * 未 connect 的 socket 可写（可发起 connect）；非阻塞 connect
-         * 进行中先推进握手（SYN+ACK 到时补最终 ACK），完成后 POLLOUT
-         * 才就绪；已连接按接收缓冲/FIN/打开状态报告 POLLIN/POLLOUT。 */
-        extern int net_tcp_finish_connect(const void *conn);
-        extern int net_tcp_rx_available(const void *conn);
-        extern int net_tcp_conn_open(const void *conn);
+         * 监听 socket（conn == NULL 且 local_port != 0）推进 SYN-ACK
+         * 并检查是否有已完成握手的待 accept 连接。 */
         const void *conn = entry->node;
-        if (!conn) return LINUX_POLLOUT;
+        if (!conn) {
+            if (entry->local_port != 0)
+                return net_tcp_listen_ready(entry->local_port) ? LINUX_POLLIN : 0;
+            return LINUX_POLLOUT;
+        }
         (void)net_tcp_finish_connect((void *)conn);
         uint32_t ready = 0;
         if (net_tcp_conn_open(conn)) ready |= LINUX_POLLOUT;
@@ -1213,12 +1815,24 @@ static uint32_t fd_ready_mask(task_t *task, int fd) {
                     return sr ? (LINUX_POLLIN | LINUX_POLLOUT) : LINUX_POLLOUT;
             }
         }
+        {
+            __attribute__((weak)) int devfs_is_console_node(const vfs_node_t *node);
+            __attribute__((weak)) int kb_input_ready(void);
+            if (devfs_is_console_node && devfs_is_console_node(entry->node)) {
+                return (kb_input_ready && kb_input_ready())
+                    ? (LINUX_POLLIN | LINUX_POLLOUT) : LINUX_POLLOUT;
+            }
+        }
     }
 
     /*
      * Regular files are always immediately ready.
      */
     return LINUX_POLLIN | LINUX_POLLOUT;
+}
+
+static uint32_t fd_ready_mask(task_t *task, int fd) {
+    return fd_ready_mask_depth(task, fd, 0);
 }
 
 static uint64_t timeout_deadline(int timeout_ms) {
@@ -1305,18 +1919,23 @@ long linux_compat_read(int fd, void *buffer, size_t count) {
     if (!buffer) return -EFAULT;
     if (count < sizeof(uint64_t)) return -EINVAL;
 
-    while (slot->value == 0) {
-        if (slot->flags & LINUX_EFD_NONBLOCK) return -EAGAIN;
-        task_yield();
-    }
-
     uint64_t value;
-    if (slot->flags & LINUX_EFD_SEMAPHORE) {
-        value = 1;
-        slot->value--;
-    } else {
-        value = slot->value;
-        slot->value = 0;
+    for (;;) {
+        uint64_t current = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+        if (!current) {
+            if (slot->flags & LINUX_EFD_NONBLOCK) return -EAGAIN;
+            task_yield();
+            continue;
+        }
+        value = (slot->flags & LINUX_EFD_SEMAPHORE) ? 1 : current;
+        uint64_t remaining = (slot->flags & LINUX_EFD_SEMAPHORE) ?
+            current - 1 : 0;
+        if (__atomic_compare_exchange_n(&slot->value, &current, remaining, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&slot->in_seq, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&slot->out_seq, 1, __ATOMIC_RELEASE);
+            break;
+        }
     }
     memcpy(buffer, &value, sizeof(value));
     return (long)sizeof(value);
@@ -1369,11 +1988,21 @@ long linux_compat_write(int fd, const void *buffer, size_t count) {
     memcpy(&value, buffer, sizeof(value));
     if (value == UINT64_MAX) return -EINVAL;
 
-    while (UINT64_MAX - 1 - slot->value < value) {
-        if (slot->flags & LINUX_EFD_NONBLOCK) return -EAGAIN;
-        task_yield();
+    uint64_t current = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (value > UINT64_MAX - 1 - current) {
+            if (slot->flags & LINUX_EFD_NONBLOCK) return -EAGAIN;
+            task_yield();
+            current = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+            continue;
+        }
+        uint64_t next = current + value;
+        if (__atomic_compare_exchange_n(&slot->value, &current, next, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&slot->in_seq, 1, __ATOMIC_RELEASE);
+            break;
+        }
     }
-    slot->value += value;
     return (long)sizeof(value);
 }
 
@@ -1660,6 +2289,33 @@ int linux_compat_close(int fd) {
     task_t *task = compat_task();
     fd_entry_t *entry = compat_fd(task, fd);
     if (!entry) return 0;
+    if (entry->type == FD_SOCKET) {
+        if (entry->node) {
+            int shared = 0;
+            if (task && task->fd_table) {
+                for (int i = 0; i < POSIX_MAX_FDS; i++) {
+                    if (i != fd && task->fd_table->entries[i].used &&
+                        task->fd_table->entries[i].type == FD_SOCKET &&
+                        task->fd_table->entries[i].node == entry->node) {
+                        shared = 1;
+                        break;
+                    }
+                }
+            }
+            if (!shared) {
+                net_tcp_conn_t *conn = (net_tcp_conn_t *)entry->node;
+                net_tcp_close(conn);
+                kfree(conn);
+            }
+            entry->node = NULL;
+        }
+        return 1;
+    }
+    if (entry->type == FD_UDP) { net_udp_close((int)entry->compat_id); return 1; }
+    if (entry->type == FD_NETLINK) {
+        netlink_slot_release(entry->compat_id);
+        return 1;
+    }
     /* fd 号复用的证据：只记 /dev/shm 与 /dev/null 这两类。
      *
      * 这里**不能按 entry->type 判**：/tmp 覆盖层的普通文件也是 FD_MEMFD，
@@ -1676,15 +2332,19 @@ int linux_compat_close(int fd) {
     }
 
     if (entry->type == FD_EVENT && entry->compat_id < LINUX_EVENT_SLOTS) {
+        spinlock_acquire(&event_slot_lock);
         event_slot_t *slot = &event_slots[entry->compat_id];
         if (slot->used && slot->refs && --slot->refs == 0)
             memset(slot, 0, sizeof(*slot));
+        spinlock_release(&event_slot_lock);
         return 1;
     }
     if (entry->type == FD_EPOLL && entry->compat_id < LINUX_EPOLL_SLOTS) {
+        spinlock_acquire(&epoll_slot_lock);
         epoll_slot_t *slot = &epoll_slots[entry->compat_id];
         if (slot->used && slot->refs && --slot->refs == 0)
             memset(slot, 0, sizeof(*slot));
+        spinlock_release(&epoll_slot_lock);
         return 1;
     }
     if (entry->type == FD_UNIX && entry->compat_id < UNIX_SOCKET_SLOTS) {
@@ -1724,31 +2384,42 @@ int linux_compat_close(int fd) {
 int posix_pipe_write_end_open(void *opaque) {
     pipe_t *pipe = (pipe_t *)opaque;
     if (!pipe) return 0;
-    task_t *self = task_current();
-    if (!self || !self->fd_table) return 1;
-    /* 同一进程的多个线程共享 fd 表，扫一次就够；这里按 thread_group
-     * 只处理当前任务自己的表即可（HBOS 的线程共享同一张 fd_table）。 */
-    for (int i = 0; i < POSIX_MAX_FDS; i++) {
-        const fd_entry_t *entry = &self->fd_table->entries[i];
-        if (entry->used && entry->type == FD_PIPE && entry->pipe == pipe &&
-            (entry->flags & O_ACCMODE) != O_RDONLY)
-            return 1;
-    }
-    return 0;
+    return __atomic_load_n(&pipe->write_refs, __ATOMIC_ACQUIRE) > 0;
 }
 
 /* 按 fd_entry 直接调整引用计数。fork 复制出来的子进程 fd 表**不和父进程
  * 共享**，所以每一条 pipe fd 都要单独 retain 一份，否则子进程 close 掉
  * 自己那份就会把父进程还在用的 pipe_t 提前 kfree 掉（UAF）。 */
 void linux_compat_retain_entry(fd_entry_t *entry) {
+    if (entry && entry->used && entry->type == FD_UDP) { (void)net_udp_retain((int)entry->compat_id); return; }
     if (!entry || !entry->used) return;
-    if (entry->type == FD_PIPE && entry->pipe) entry->pipe->ref_count++;
+    if (entry->type == FD_NETLINK && entry->compat_id < LINUX_NETLINK_SLOTS) {
+        linux_netlink_slot_t *slot = &linux_netlink_slots[entry->compat_id];
+        if (slot->used && slot->refs < UINT32_MAX) slot->refs++;
+        return;
+    }
+    if (entry->type == FD_PIPE && entry->pipe) {
+        __atomic_add_fetch(&entry->pipe->ref_count, 1, __ATOMIC_ACQ_REL);
+        if ((entry->flags & O_ACCMODE) != O_RDONLY)
+            __atomic_add_fetch(&entry->pipe->write_refs, 1, __ATOMIC_ACQ_REL);
+    }
 }
 
 void linux_compat_release_entry(fd_entry_t *entry) {
+    if (entry && entry->used && entry->type == FD_UDP) { net_udp_close((int)entry->compat_id); return; }
     if (!entry || !entry->used) return;
+    if (entry->type == FD_NETLINK) {
+        netlink_slot_release(entry->compat_id);
+        return;
+    }
     if (entry->type == FD_PIPE && entry->pipe) {
-        if (--entry->pipe->ref_count <= 0) kfree(entry->pipe);
+        pipe_t *p = entry->pipe;
+        if ((entry->flags & O_ACCMODE) != O_RDONLY) {
+            if (__atomic_sub_fetch(&p->write_refs, 1, __ATOMIC_ACQ_REL) <= 0)
+                __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+        }
+        if (__atomic_sub_fetch(&p->ref_count, 1, __ATOMIC_ACQ_REL) <= 0)
+            kfree(p);
         entry->pipe = NULL;
     }
 }
@@ -1757,12 +2428,20 @@ void linux_compat_retain(int fd) {
     task_t *task = compat_task();
     fd_entry_t *entry = compat_fd(task, fd);
     if (!entry) return;
-    if (entry->type == FD_EVENT && entry->compat_id < LINUX_EVENT_SLOTS) {
+    if (entry->type == FD_UDP) { (void)net_udp_retain((int)entry->compat_id); return; }
+    if (entry->type == FD_NETLINK && entry->compat_id < LINUX_NETLINK_SLOTS) {
+        linux_netlink_slot_t *slot = &linux_netlink_slots[entry->compat_id];
+        if (slot->used && slot->refs < UINT32_MAX) slot->refs++;
+    } else if (entry->type == FD_EVENT && entry->compat_id < LINUX_EVENT_SLOTS) {
+        spinlock_acquire(&event_slot_lock);
         event_slot_t *slot = &event_slots[entry->compat_id];
         if (slot->used && slot->refs < UINT32_MAX) slot->refs++;
+        spinlock_release(&event_slot_lock);
     } else if (entry->type == FD_EPOLL && entry->compat_id < LINUX_EPOLL_SLOTS) {
+        spinlock_acquire(&epoll_slot_lock);
         epoll_slot_t *slot = &epoll_slots[entry->compat_id];
         if (slot->used && slot->refs < UINT32_MAX) slot->refs++;
+        spinlock_release(&epoll_slot_lock);
     } else if (entry->type == FD_UNIX &&
                entry->compat_id < UNIX_SOCKET_SLOTS) {
         unix_socket_slot_t *slot = &unix_socket_slots[entry->compat_id];
@@ -1779,7 +2458,9 @@ void linux_compat_retain(int fd) {
     } else if (entry->type == FD_PIPE && entry->pipe) {
         /* dup(2)/dup2(2)/F_DUPFD：新 fd 与旧 fd 共享同一个 pipe_t，
          * 必须再记一笔，否则任意一端 close 就把整个管道拆了。 */
-        entry->pipe->ref_count++;
+        __atomic_add_fetch(&entry->pipe->ref_count, 1, __ATOMIC_ACQ_REL);
+        if ((entry->flags & O_ACCMODE) != O_RDONLY)
+            __atomic_add_fetch(&entry->pipe->write_refs, 1, __ATOMIC_ACQ_REL);
     }
 }
 
@@ -1797,13 +2478,20 @@ void linux_compat_retain_task(struct task *opaque_task) {
     for (int fd = 0; fd < POSIX_MAX_FDS; fd++) {
         fd_entry_t *entry = compat_fd(task, fd);
         if (!entry) continue;
-        if (entry->type == FD_EVENT && entry->compat_id < LINUX_EVENT_SLOTS) {
+        if (entry->type == FD_NETLINK && entry->compat_id < LINUX_NETLINK_SLOTS) {
+            linux_netlink_slot_t *slot = &linux_netlink_slots[entry->compat_id];
+            if (slot->used && slot->refs < UINT32_MAX) slot->refs++;
+        } else if (entry->type == FD_EVENT && entry->compat_id < LINUX_EVENT_SLOTS) {
+            spinlock_acquire(&event_slot_lock);
             event_slot_t *slot = &event_slots[entry->compat_id];
             if (slot->used && slot->refs < UINT32_MAX) slot->refs++;
+            spinlock_release(&event_slot_lock);
         } else if (entry->type == FD_EPOLL &&
                    entry->compat_id < LINUX_EPOLL_SLOTS) {
+            spinlock_acquire(&epoll_slot_lock);
             epoll_slot_t *slot = &epoll_slots[entry->compat_id];
             if (slot->used && slot->refs < UINT32_MAX) slot->refs++;
+            spinlock_release(&epoll_slot_lock);
         } else if (entry->type == FD_UNIX &&
                    entry->compat_id < UNIX_SOCKET_SLOTS) {
             unix_socket_slot_t *slot = &unix_socket_slots[entry->compat_id];
@@ -1827,15 +2515,21 @@ void linux_compat_release_task(struct task *opaque_task) {
     for (int fd = 0; fd < POSIX_MAX_FDS; fd++) {
         fd_entry_t *entry = compat_fd(task, fd);
         if (!entry) continue;
-        if (entry->type == FD_EVENT && entry->compat_id < LINUX_EVENT_SLOTS) {
+        if (entry->type == FD_NETLINK) {
+            netlink_slot_release(entry->compat_id);
+        } else if (entry->type == FD_EVENT && entry->compat_id < LINUX_EVENT_SLOTS) {
+            spinlock_acquire(&event_slot_lock);
             event_slot_t *slot = &event_slots[entry->compat_id];
             if (slot->used && slot->refs && --slot->refs == 0)
                 memset(slot, 0, sizeof(*slot));
+            spinlock_release(&event_slot_lock);
         } else if (entry->type == FD_EPOLL &&
                    entry->compat_id < LINUX_EPOLL_SLOTS) {
+            spinlock_acquire(&epoll_slot_lock);
             epoll_slot_t *slot = &epoll_slots[entry->compat_id];
             if (slot->used && slot->refs && --slot->refs == 0)
                 memset(slot, 0, sizeof(*slot));
+            spinlock_release(&epoll_slot_lock);
         } else if (entry->type == FD_UNIX &&
                    entry->compat_id < UNIX_SOCKET_SLOTS) {
             unix_socket_slot_t *slot = &unix_socket_slots[entry->compat_id];
@@ -1861,12 +2555,16 @@ int linux_compat_poll(linux_pollfd_t *fds, uint32_t count, int timeout_ms) {
     task_t *task = compat_task();
     if (!task) return compat_set_errno(ESRCH);
     uint64_t deadline = timeout_deadline(timeout_ms);
+    uint32_t spins = 0;
 
     for (;;) {
         int ready_count = 0;
+        int has_net = 0;
         for (uint32_t i = 0; i < count; i++) {
             fds[i].revents = 0;
             if (fds[i].fd < 0) continue;
+            fd_entry_t *fe = compat_fd(task, fds[i].fd);
+            if (fe && fe->type == FD_SOCKET) has_net = 1;
             uint32_t mask = fd_ready_mask(task, fds[i].fd);
             uint32_t requested = (uint16_t)fds[i].events;
             uint32_t result = mask &
@@ -1876,11 +2574,12 @@ int linux_compat_poll(linux_pollfd_t *fds, uint32_t count, int timeout_ms) {
         }
         if (ready_count || timeout_expired(timeout_ms, deadline))
             return ready_count;
-        /* 泵网络收包分发：AF_INET socket 的数据要经分发器落进槽，
-         * poll 等待期间不泵的话永远等不到就绪 */
-        extern void net_pump(void);
-        net_pump();
-        task_yield();
+        if (has_net) {
+            extern void net_pump(void);
+            net_pump();
+        }
+        if (spins++ < 2) task_yield();
+        else task_sleep_ticks(1);
     }
 }
 
@@ -1900,31 +2599,48 @@ int linux_compat_eventfd2(uint32_t initial_value, int flags) {
                   LINUX_EFD_CLOEXEC))
         return compat_set_errno(EINVAL);
 
+    spinlock_acquire(&event_slot_lock);
     for (uint32_t i = 0; i < LINUX_EVENT_SLOTS; i++) {
         if (event_slots[i].used) continue;
-        event_slots[i].used = 1;
+        memset(&event_slots[i], 0, sizeof(event_slots[i]));
         event_slots[i].refs = 1;
-        event_slots[i].value = initial_value;
+        __atomic_store_n(&event_slots[i].value, initial_value, __ATOMIC_RELAXED);
         event_slots[i].flags = flags;
+        event_slots[i].used = 1;
         int fd = compat_fd_alloc(compat_task(), FD_EVENT, i, flags | O_RDWR);
         if (fd < 0) memset(&event_slots[i], 0, sizeof(event_slots[i]));
+        spinlock_release(&event_slot_lock);
         return fd;
     }
+    spinlock_release(&event_slot_lock);
+    console_puts("[COMPAT-FULL] event_slots\n");
     return compat_set_errno(ENFILE);
 }
 
 int linux_compat_epoll_create1(int flags) {
     if (flags & ~O_CLOEXEC) return compat_set_errno(EINVAL);
+    uint32_t slot_id = LINUX_EPOLL_SLOTS;
+    spinlock_acquire(&epoll_slot_lock);
     for (uint32_t i = 0; i < LINUX_EPOLL_SLOTS; i++) {
         if (epoll_slots[i].used) continue;
         memset(&epoll_slots[i], 0, sizeof(epoll_slots[i]));
-        epoll_slots[i].used = 1;
         epoll_slots[i].refs = 1;
-        int fd = compat_fd_alloc(compat_task(), FD_EPOLL, i, flags | O_RDWR);
-        if (fd < 0) memset(&epoll_slots[i], 0, sizeof(epoll_slots[i]));
-        return fd;
+        __atomic_store_n(&epoll_slots[i].used, 1, __ATOMIC_RELEASE);
+        slot_id = i;
+        break;
     }
-    return compat_set_errno(ENFILE);
+    spinlock_release(&epoll_slot_lock);
+    if (slot_id >= LINUX_EPOLL_SLOTS) {
+        console_puts("[COMPAT-FULL] epoll_slots\n");
+        return compat_set_errno(ENFILE);
+    }
+    int fd = compat_fd_alloc(compat_task(), FD_EPOLL, slot_id, flags | O_RDWR);
+    if (fd < 0) {
+        spinlock_acquire(&epoll_slot_lock);
+        memset(&epoll_slots[slot_id], 0, sizeof(epoll_slots[slot_id]));
+        spinlock_release(&epoll_slot_lock);
+    }
+    return fd;
 }
 
 int linux_compat_epoll_ctl(int epfd, int operation, int fd,
@@ -1937,6 +2653,7 @@ int linux_compat_epoll_ctl(int epfd, int operation, int fd,
     if (operation != LINUX_EPOLL_CTL_DEL && !event)
         return compat_set_errno(EFAULT);
 
+    spinlock_acquire(&epoll->watch_lock);
     int found = -1;
     int empty = -1;
     for (int i = 0; i < LINUX_EPOLL_WATCHES; i++) {
@@ -1945,31 +2662,56 @@ int linux_compat_epoll_ctl(int epfd, int operation, int fd,
         if (!epoll->watches[i].used && empty < 0) empty = i;
     }
 
+    int rc = 0;
     if (operation == LINUX_EPOLL_CTL_ADD) {
-        if (found >= 0) return compat_set_errno(EEXIST);
-        if (empty < 0) return compat_set_errno(ENOSPC);
-        epoll->watches[empty].used = 1;
-        epoll->watches[empty].fd = fd;
-        epoll->watches[empty].event = *event;
-        epoll->watches[empty].last_mask = 0;
-        epoll->watches[empty].oneshot_done = 0;
-        return 0;
+        if (found >= 0) {
+            rc = compat_set_errno(EEXIST);
+        } else if (empty < 0) {
+            rc = compat_set_errno(ENOSPC);
+        } else {
+            epoll->watches[empty].used = 1;
+            epoll->watches[empty].fd = fd;
+            epoll->watches[empty].event = *event;
+            epoll->watches[empty].last_mask = 0;
+            epoll->watches[empty].last_in_seq = 0;
+            epoll->watches[empty].last_out_seq = 0;
+            epoll->watches[empty].oneshot_done = 0;
+        }
+    } else if (operation == LINUX_EPOLL_CTL_MOD) {
+        if (found < 0) {
+            rc = compat_set_errno(ENOENT);
+        } else {
+            epoll->watches[found].event = *event;
+            /* Re-arming via MOD resets the edge tracker and wakes a dormant
+             * EPOLLONESHOT watch, matching Linux semantics. */
+            epoll->watches[found].last_mask = 0;
+            epoll->watches[found].last_in_seq = 0;
+            epoll->watches[found].last_out_seq = 0;
+            epoll->watches[found].oneshot_done = 0;
+        }
+    } else if (operation == LINUX_EPOLL_CTL_DEL) {
+        if (found < 0) {
+            rc = compat_set_errno(ENOENT);
+        } else {
+            memset(&epoll->watches[found], 0, sizeof(epoll->watches[found]));
+        }
+    } else {
+        rc = compat_set_errno(EINVAL);
     }
-    if (operation == LINUX_EPOLL_CTL_MOD) {
-        if (found < 0) return compat_set_errno(ENOENT);
-        epoll->watches[found].event = *event;
-        /* Re-arming via MOD resets the edge tracker and wakes a dormant
-         * EPOLLONESHOT watch, matching Linux semantics. */
-        epoll->watches[found].last_mask = 0;
-        epoll->watches[found].oneshot_done = 0;
-        return 0;
+    {
+        fd_entry_t *watched = compat_fd(task, fd);
+        if (watched && watched->type == FD_UNIX) {
+            unix_socket_slot_t *socket = unix_for_fd(task, fd);
+            if (socket && socket->local_port == 443)
+                bili_listener_debug("epoll-ctl", epfd, fd, operation,
+                                    socket->listening ?
+                                        linux_net_accept_queue_count(&socket->pending) : 0,
+                                    event ? event->events : 0,
+                                    socket->local_port, socket->peer_port);
+        }
     }
-    if (operation == LINUX_EPOLL_CTL_DEL) {
-        if (found < 0) return compat_set_errno(ENOENT);
-        memset(&epoll->watches[found], 0, sizeof(epoll->watches[found]));
-        return 0;
-    }
-    return compat_set_errno(EINVAL);
+    spinlock_release(&epoll->watch_lock);
+    return rc;
 }
 
 int linux_compat_epoll_wait(int epfd, linux_epoll_event_t *events,
@@ -1982,37 +2724,61 @@ int linux_compat_epoll_wait(int epfd, linux_epoll_event_t *events,
     epoll_slot_t *epoll = epoll_for_fd(task, epfd);
     if (!epoll) return compat_set_errno(EBADF);
     uint64_t deadline = timeout_deadline(timeout_ms);
+    uint32_t spins = 0;
 
     for (;;) {
         int count = 0;
+        int has_net = 0;
         for (int i = 0; i < LINUX_EPOLL_WATCHES && count < max_events; i++) {
-            epoll_watch_t *watch = &epoll->watches[i];
-            if (!watch->used) continue;
-            if (watch->oneshot_done) continue;
-            uint32_t mask = fd_ready_mask(task, watch->fd);
+            epoll_watch_t watch;
+            if (!epoll_watch_snapshot(epoll, i, &watch)) continue;
+            if (watch.oneshot_done) continue;
+            uint32_t in_seq = 0, out_seq = 0;
+            fd_io_seq(task, watch.fd, &in_seq, &out_seq);
+            uint32_t mask = fd_ready_mask(task, watch.fd);
             uint32_t result = mask &
-                (watch->event.events | LINUX_POLLERR | LINUX_POLLHUP);
-            if (watch->event.events & LINUX_EPOLLET) {
-                /* Edge-triggered: report only ready bits that appeared
-                 * since the last scan.  EPOLLERR/EPOLLHUP are exempt and
-                 * always surface, as on Linux. */
-                result = (result & ~watch->last_mask) |
-                         (result & (LINUX_POLLERR | LINUX_POLLHUP));
+                (watch.event.events | LINUX_POLLERR | LINUX_POLLHUP);
+            fd_entry_t *diag_entry = compat_fd(task, watch.fd);
+            if (diag_entry && diag_entry->type == FD_UNIX) {
+                unix_socket_slot_t *diag_socket = unix_for_fd(task, watch.fd);
+                if (diag_socket && diag_socket->local_port == 443)
+                    bili_listener_debug("epoll-scan", epfd, watch.fd,
+                                        (int)diag_entry->type,
+                                        linux_net_accept_queue_count(&diag_socket->pending),
+                                        result, diag_socket->local_port,
+                                        diag_socket->peer_port);
             }
-            /* Track the observed ready mask for the next edge scan. */
-            watch->last_mask = mask;
+            /* A listening socket's readiness is queue state.  Its accept
+             * queue can be filled by another task after the edge snapshot,
+             * so applying the generic edge suppression here can lose the
+             * only wakeup and strand an Electron accept loop forever.  Keep
+             * the readable event visible until accept drains the queue. */
+            int listener_ready = 0;
+            fd_entry_t *watched_entry = compat_fd(task, watch.fd);
+            if (watched_entry && watched_entry->type == FD_SOCKET)
+                has_net = 1;
+            if (watched_entry && watched_entry->type == FD_UNIX) {
+                unix_socket_slot_t *watched_socket = unix_for_fd(task, watch.fd);
+                listener_ready = watched_socket && watched_socket->listening &&
+                    linux_net_accept_queue_count(&watched_socket->pending) > 0;
+            }
+            if (!listener_ready)
+                result = epoll_edge_filter(result, &watch, in_seq, out_seq);
+            int oneshot_done = (result && (watch.event.events & LINUX_EPOLLONESHOT)) ? 1 : 0;
+            /* Track the observed ready mask and I/O sequences for the next edge scan. */
+            epoll_watch_observe(epoll, watch.fd, mask, in_seq, out_seq, oneshot_done);
             if (!result) continue;
-            events[count] = watch->event;
+            events[count] = watch.event;
             events[count].events = result;
             count++;
-            if (watch->event.events & LINUX_EPOLLONESHOT)
-                watch->oneshot_done = 1;
         }
         if (count || timeout_expired(timeout_ms, deadline)) return count;
-        /* 同 poll：等待期间泵网络，AF_INET 收包才能落槽并反映到就绪位 */
-        extern void net_pump(void);
-        net_pump();
-        task_yield();
+        if (has_net) {
+            extern void net_pump(void);
+            net_pump();
+        }
+        if (spins++ < 2) task_yield();
+        else task_sleep_ticks(1);
     }
 }
 
@@ -2039,6 +2805,7 @@ int linux_compat_inotify_init1(int flags) {
         return fd;
     }
     inotify_lock_leave();
+    console_puts("[COMPAT-FULL] inotify_slots\n");
     return compat_set_errno(ENFILE);
 }
 
@@ -2425,8 +3192,12 @@ int linux_compat_unix_listen(int fd, int backlog) {
     if (backlog < 0) return compat_set_errno(EINVAL);
     if (backlog == 0) backlog = 1;
     if (backlog > UNIX_SOCKET_BACKLOG) backlog = UNIX_SOCKET_BACKLOG;
-    slot->backlog = (uint8_t)backlog;
+    linux_net_accept_queue_set_limit(&slot->pending, (uint8_t)backlog);
     slot->listening = 1;
+    if (slot->local_port == 443)
+        bili_listener_debug("listen", -1, fd, backlog,
+                            linux_net_accept_queue_count(&slot->pending),
+                            0, slot->local_port, slot->peer_port);
     return 0;
 }
 
@@ -2449,8 +3220,7 @@ int linux_compat_unix_connect(int fd, const void *address, size_t length) {
         }
     }
     if (!listener) return compat_set_errno(ECONNREFUSED);
-    if (listener->pending_count >= listener->backlog)
-        return compat_set_errno(EAGAIN);
+    uint32_t pending_before = linux_net_accept_queue_count(&listener->pending);
 
     unix_socket_slot_t *server =
         unix_slot_alloc(LINUX_SOCK_STREAM, listener->flags);
@@ -2460,12 +3230,26 @@ int linux_compat_unix_connect(int fd, const void *address, size_t length) {
     server->owner_pid = listener->owner_pid;
     memcpy(server->address, listener->address, listener->address_length);
     server->address_length = listener->address_length;
+    server->loopback = client->loopback;
+    server->local_port = listener->local_port;
+    server->peer_port = client->local_port;
     client->peer = server_index;
+    client->peer_port = listener->local_port;
     server->peer = client_index;
-    listener->pending[listener->pending_write] = (uint8_t)server_index;
-    listener->pending_write =
-        (uint8_t)((listener->pending_write + 1) % UNIX_SOCKET_BACKLOG);
-    listener->pending_count++;
+    if (linux_net_accept_queue_push(&listener->pending,
+                                    (uint8_t)server_index) < 0) {
+        unix_slot_reset(server);
+        return compat_set_errno(EAGAIN);
+    }
+    __atomic_fetch_add(&listener->in_seq, 1, __ATOMIC_RELEASE);
+    uint32_t pending = linux_net_accept_queue_count(&listener->pending);
+    if (listener->local_port == 443)
+        bili_listener_debug("queued", -1, fd, unix_slot_index(listener),
+                            pending, pending_before,
+                            listener->local_port, client->peer_port);
+    if (client->loopback)
+        loopback_debug("queued", fd, (int)pending,
+                       client->local_port, client->peer_port);
     return 0;
 }
 
@@ -2474,7 +3258,8 @@ int linux_compat_unix_accept(int fd, void *address, uint32_t *length) {
     if (!listener) return compat_set_errno(EBADF);
     if (!listener->listening) return compat_set_errno(EINVAL);
 
-    while (!listener->pending_count) {
+    uint8_t queued_slot;
+    while (linux_net_accept_queue_pop(&listener->pending, &queued_slot) < 0) {
         fd_entry_t *entry = compat_fd(compat_task(), fd);
         if ((entry && (entry->flags & O_NONBLOCK)) ||
             (listener->flags & LINUX_SOCK_NONBLOCK))
@@ -2482,10 +3267,16 @@ int linux_compat_unix_accept(int fd, void *address, uint32_t *length) {
         task_yield();
         if (!listener->used) return compat_set_errno(EBADF);
     }
-    int server_index = listener->pending[listener->pending_read];
-    listener->pending_read =
-        (uint8_t)((listener->pending_read + 1) % UNIX_SOCKET_BACKLOG);
-    listener->pending_count--;
+    int server_index = queued_slot;
+    __atomic_fetch_add(&listener->in_seq, 1, __ATOMIC_RELEASE);
+    uint32_t pending = linux_net_accept_queue_count(&listener->pending);
+    if (listener->local_port == 443)
+        bili_listener_debug("accept", -1, fd, server_index,
+                            pending, 0,
+                            listener->local_port, listener->peer_port);
+    if (listener->loopback)
+        loopback_debug("accept", fd, (int)pending,
+                       listener->local_port, listener->peer_port);
     if (server_index < 0 || server_index >= UNIX_SOCKET_SLOTS ||
         !unix_socket_slots[server_index].used)
         return compat_set_errno(ECONNABORTED);
@@ -2509,6 +3300,16 @@ int linux_compat_unix_accept(int fd, void *address, uint32_t *length) {
             return compat_set_errno(EFAULT);
         }
         unix_socket_slot_t *server = &unix_socket_slots[server_index];
+        if (server->loopback) {
+            uint32_t available = *length;
+            uint8_t peer_address[16];
+            loopback_sockaddr(peer_address, server->peer_port);
+            if (available) memcpy(address, peer_address,
+                                  available < sizeof(peer_address) ?
+                                  available : sizeof(peer_address));
+            *length = sizeof(peer_address);
+            return accepted;
+        }
         unix_socket_slot_t *peer = server->peer >= 0 &&
             server->peer < UNIX_SOCKET_SLOTS ?
             &unix_socket_slots[server->peer] : NULL;
@@ -2522,6 +3323,132 @@ int linux_compat_unix_accept(int fd, void *address, uint32_t *length) {
         }
     }
     return accepted;
+}
+
+static void loopback_sockaddr(uint8_t address[16], uint16_t port) {
+    memset(address, 0, 16);
+    uint16_t family = 2;
+    memcpy(address, &family, sizeof(family));
+    address[2] = (uint8_t)(port >> 8);
+    address[3] = (uint8_t)port;
+    address[4] = 127;
+    address[7] = 1;
+}
+
+static int loopback_unix_address(uint16_t port, uint8_t address[64],
+                                 uint32_t *length) {
+    static const char prefix[] = "hbos-tcp4:";
+    char digits[5];
+    uint32_t count = 0;
+    do {
+        digits[count++] = (char)('0' + port % 10);
+        port = (uint16_t)(port / 10);
+    } while (port && count < sizeof(digits));
+    uint32_t path_len = 1 + sizeof(prefix) - 1 + count;
+    if (path_len + sizeof(uint16_t) > 64) return -1;
+    memset(address, 0, 64);
+    uint16_t family = LINUX_AF_UNIX;
+    memcpy(address, &family, sizeof(family));
+    memcpy(address + sizeof(family) + 1, prefix, sizeof(prefix) - 1);
+    for (uint32_t i = 0; i < count; i++)
+        address[sizeof(family) + sizeof(prefix) + i] = digits[count - i - 1];
+    *length = (uint32_t)(sizeof(family) + path_len);
+    return 0;
+}
+
+static unix_socket_slot_t *loopback_convert_fd(int fd) {
+    task_t *task = compat_task();
+    fd_entry_t *entry = compat_fd(task, fd);
+    if (!entry) {
+        compat_set_errno(EBADF);
+        return NULL;
+    }
+    if (entry->type == FD_UNIX) {
+        unix_socket_slot_t *slot = unix_for_fd(task, fd);
+        if (slot && slot->loopback) return slot;
+        compat_set_errno(EINVAL);
+        return NULL;
+    }
+    if (entry->type != FD_SOCKET) {
+        compat_set_errno(ENOTSOCK);
+        return NULL;
+    }
+    unix_socket_slot_t *slot = unix_slot_alloc(
+        LINUX_SOCK_STREAM,
+        (entry->flags & O_NONBLOCK) ? LINUX_SOCK_NONBLOCK : 0);
+    if (!slot) {
+        compat_set_errno(ENFILE);
+        return NULL;
+    }
+    int index = unix_slot_index(slot);
+    slot->refs = 1;
+    slot->loopback = 1;
+    slot->local_port = entry->local_port;
+    entry->type = FD_UNIX;
+    entry->compat_id = (uint32_t)index;
+    entry->node = NULL;
+    return slot;
+}
+
+int linux_compat_loopback_bind(int fd, uint16_t port) {
+    unix_socket_slot_t *slot = loopback_convert_fd(fd);
+    if (!slot) return -1;
+    if (slot->address_length) return compat_set_errno(EINVAL);
+    uint8_t address[64];
+    uint32_t length;
+    if (loopback_unix_address(port, address, &length) < 0)
+        return compat_set_errno(EINVAL);
+    if (linux_compat_unix_bind(fd, address, length) < 0) return -1;
+    slot->loopback = 1;
+    slot->local_port = port;
+    console_puts("[LOOPBACK] bind port=");
+    compat_put_dec(port);
+    console_puts("\n");
+    return 0;
+}
+
+int linux_compat_loopback_connect(int fd, uint16_t port) {
+    unix_socket_slot_t *slot = loopback_convert_fd(fd);
+    if (!slot) return -1;
+    if (!slot->local_port) {
+        static uint16_t next_port = 49152;
+        slot->local_port = next_port++;
+        if (next_port < 49152) next_port = 49152;
+    }
+    slot->loopback = 1;
+    slot->peer_port = port;
+    uint8_t address[64];
+    uint32_t length;
+    if (loopback_unix_address(port, address, &length) < 0)
+        return compat_set_errno(EINVAL);
+    int ret = linux_compat_unix_connect(fd, address, length);
+    console_puts("[LOOPBACK] connect port=");
+    compat_put_dec(port);
+    console_puts(ret == 0 ? " connected\n" : " refused\n");
+    return ret;
+}
+
+int linux_compat_loopback_name(int fd, int peer, void *address,
+                               uint32_t *length) {
+    unix_socket_slot_t *slot = unix_for_fd(compat_task(), fd);
+    if (!slot || !slot->loopback) return compat_set_errno(EBADF);
+    if (!address || !length) return compat_set_errno(EFAULT);
+    if (peer && !slot->peer_port &&
+        (slot->peer < 0 || slot->peer >= UNIX_SOCKET_SLOTS ||
+         !unix_socket_slots[slot->peer].used))
+        return compat_set_errno(ENOTCONN);
+    uint32_t needed = 16;
+    uint32_t available = *length;
+    uint8_t result[16];
+    loopback_sockaddr(result, peer ? slot->peer_port : slot->local_port);
+    if (available) memcpy(address, result, available < needed ? available : needed);
+    *length = needed;
+    return 0;
+}
+
+int linux_compat_is_loopback_socket(int fd) {
+    unix_socket_slot_t *slot = unix_for_fd(compat_task(), fd);
+    return slot && slot->loopback;
 }
 
 int linux_compat_unix_getsockname(int fd, void *address, uint32_t *length) {
@@ -2540,6 +3467,19 @@ int linux_compat_unix_getpeername(int fd, void *address, uint32_t *length) {
                                address, length);
 }
 
+/* Protect stream bytes and indices together. Increments/decrements of the
+ * old receive_count raced across CPUs, corrupting the Wayland byte stream. */
+static spinlock_t unix_buffer_lock;
+static uint64_t unix_buffer_lock_irqsave(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&unix_buffer_lock);
+    return flags;
+}
+static void unix_buffer_unlock_irqrestore(uint64_t flags) {
+    spinlock_release(&unix_buffer_lock);
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
+}
 long linux_compat_unix_send(int fd, const void *buffer, size_t count,
                             int flags) {
     if (!buffer && count) return -EFAULT;
@@ -2548,78 +3488,82 @@ long linux_compat_unix_send(int fd, const void *buffer, size_t count,
     if (!slot) return -EBADF;
     if (slot->listening) return -ENOTCONN;
     if (slot->write_shutdown) return -EPIPE;
-    if (flags & ~(LINUX_MSG_IGNORABLE_FLAGS | LINUX_MSG_IGNORED))
+    if (flags & ~(LINUX_MSG_IGNORABLE_FLAGS | LINUX_MSG_IGNORED | LINUX_MSG_PEEK))
         return -EOPNOTSUPP;
-    if (!count) return 0;
-
     size_t written = 0;
     while (written < count) {
+        uint64_t irq = unix_buffer_lock_irqsave();
         if (slot->peer < 0 || slot->peer >= UNIX_SOCKET_SLOTS ||
-            !unix_socket_slots[slot->peer].used)
+            !unix_socket_slots[slot->peer].used ||
+            unix_socket_slots[slot->peer].read_shutdown) {
+            unix_buffer_unlock_irqrestore(irq);
             return written ? (long)written : -EPIPE;
-        unix_socket_slot_t *peer = &unix_socket_slots[slot->peer];
-        if (peer->read_shutdown)
-            return written ? (long)written : -EPIPE;
-        if (peer->receive_count == UNIX_SOCKET_BUFFER) {
-            if ((entry && (entry->flags & O_NONBLOCK)) ||
-                (slot->flags & LINUX_SOCK_NONBLOCK) ||
-                (flags & LINUX_MSG_DONTWAIT))
-                return written ? (long)written : -EAGAIN;
-            task_yield();
-            continue;
         }
-        peer->receive[peer->write_position] =
-            ((const uint8_t *)buffer)[written++];
-        peer->write_position =
-            (peer->write_position + 1) % UNIX_SOCKET_BUFFER;
-        peer->receive_count++;
+        unix_socket_slot_t *peer = &unix_socket_slots[slot->peer];
+        size_t space = UNIX_SOCKET_BUFFER - peer->receive_count;
+        size_t chunk = count - written;
+        if (chunk > space) chunk = space;
+        for (size_t i=0; i<chunk; i++) {
+            peer->receive[peer->write_position] = ((const uint8_t *)buffer)[written+i];
+            peer->write_position = (peer->write_position + 1) % UNIX_SOCKET_BUFFER;
+        }
+        peer->receive_count += (uint32_t)chunk;
+        if (chunk) __atomic_fetch_add(&peer->in_seq, 1, __ATOMIC_RELEASE);
+        if (slot->loopback)
+            loopback_debug("send", fd, (int)chunk,
+                           slot->local_port, slot->peer_port);
+        written += chunk;
+        unix_buffer_unlock_irqrestore(irq);
+        if (written == count) break;
+        if ((entry && (entry->flags & O_NONBLOCK)) ||
+            (slot->flags & LINUX_SOCK_NONBLOCK) || (flags & LINUX_MSG_DONTWAIT))
+            return written ? (long)written : -EAGAIN;
+        task_yield();
     }
     return (long)written;
 }
-
 long linux_compat_unix_recv(int fd, void *buffer, size_t count, int flags) {
     if (!buffer && count) return -EFAULT;
     unix_socket_slot_t *slot = unix_for_fd(compat_task(), fd);
     fd_entry_t *entry = compat_fd(compat_task(), fd);
     if (!slot) return -EBADF;
     if (slot->listening) return -ENOTCONN;
-    if (slot->read_shutdown) return 0;
-    if (flags & ~(LINUX_MSG_IGNORABLE_FLAGS | LINUX_MSG_IGNORED))
+    if (flags & ~(LINUX_MSG_IGNORABLE_FLAGS | LINUX_MSG_IGNORED | LINUX_MSG_PEEK))
         return -EOPNOTSUPP;
     if (!count) return 0;
-
-    while (!slot->receive_count) {
-        if (slot->peer < 0 || slot->peer >= UNIX_SOCKET_SLOTS ||
-            !unix_socket_slots[slot->peer].used)
-            return 0;
-        if (unix_socket_slots[slot->peer].write_shutdown)
-            return 0;
+    for (;;) {
+        uint64_t irq = unix_buffer_lock_irqsave();
+        size_t received = count;
+        if (received > slot->receive_count) received = slot->receive_count;
+        uint32_t position = slot->read_position;
+        for (size_t i=0; i<received; i++) {
+            ((uint8_t *)buffer)[i] = slot->receive[position];
+            position = (position + 1) % UNIX_SOCKET_BUFFER;
+        }
+        if (!(flags & LINUX_MSG_PEEK)) {
+            slot->read_position = position;
+            slot->receive_count -= (uint32_t)received;
+            if (received) {
+                __atomic_fetch_add(&slot->in_seq, 1, __ATOMIC_RELEASE);
+                if (slot->peer >= 0 && slot->peer < UNIX_SOCKET_SLOTS &&
+                    unix_socket_slots[slot->peer].used)
+                    __atomic_fetch_add(&unix_socket_slots[slot->peer].out_seq, 1, __ATOMIC_RELEASE);
+            }
+        }
+        if (slot->loopback && received)
+            loopback_debug("recv", fd, (int)received,
+                           slot->local_port, slot->peer_port);
+        int eof = slot->read_shutdown || slot->peer < 0 ||
+            slot->peer >= UNIX_SOCKET_SLOTS ||
+            !unix_socket_slots[slot->peer].used ||
+            unix_socket_slots[slot->peer].write_shutdown;
+        unix_buffer_unlock_irqrestore(irq);
+        if (received || eof) return (long)received;
         if ((entry && (entry->flags & O_NONBLOCK)) ||
-            (slot->flags & LINUX_SOCK_NONBLOCK) ||
-            (flags & LINUX_MSG_DONTWAIT))
+            (slot->flags & LINUX_SOCK_NONBLOCK) || (flags & LINUX_MSG_DONTWAIT))
             return -EAGAIN;
         task_yield();
     }
-
-    if (flags & LINUX_MSG_PEEK) {
-        size_t peeked = 0;
-        uint32_t position = slot->read_position;
-        while (peeked < count && peeked < slot->receive_count) {
-            ((uint8_t *)buffer)[peeked++] = slot->receive[position];
-            position = (position + 1) % UNIX_SOCKET_BUFFER;
-        }
-        return (long)peeked;
-    }
-
-    size_t received = 0;
-    while (received < count && slot->receive_count) {
-        ((uint8_t *)buffer)[received++] =
-            slot->receive[slot->read_position];
-        slot->read_position =
-            (slot->read_position + 1) % UNIX_SOCKET_BUFFER;
-        slot->receive_count--;
-    }
-    return (long)received;
 }
 
 int linux_compat_unix_getsockopt(int fd, int level, int option,
@@ -2686,6 +3630,13 @@ int linux_compat_unix_shutdown(int fd, int how) {
     if (how < 0 || how > 2) return compat_set_errno(EINVAL);
     if (how == 0 || how == 2) slot->read_shutdown = 1;
     if (how == 1 || how == 2) slot->write_shutdown = 1;
+    __atomic_fetch_add(&slot->in_seq, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&slot->out_seq, 1, __ATOMIC_RELEASE);
+    if (slot->peer >= 0 && slot->peer < UNIX_SOCKET_SLOTS &&
+        unix_socket_slots[slot->peer].used) {
+        __atomic_fetch_add(&unix_socket_slots[slot->peer].in_seq, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&unix_socket_slots[slot->peer].out_seq, 1, __ATOMIC_RELEASE);
+    }
     return 0;
 }
 
@@ -2725,6 +3676,7 @@ int linux_compat_unix_send_rights(int fd, const int *fds, size_t count) {
     receiver->rights_write =
         (uint8_t)((receiver->rights_write + 1) % UNIX_RIGHTS_QUEUE);
     receiver->rights_count++;
+    __atomic_fetch_add(&receiver->in_seq, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -2748,7 +3700,7 @@ int linux_compat_unix_recv_rights(int fd, int *fds, size_t capacity,
             int new_fd = -1;
             if (*received < capacity) {
                 for (int candidate = 3; candidate < POSIX_MAX_FDS; candidate++) {
-                    if (!task->fd_table->entries[candidate].used) {
+                    if (!__atomic_test_and_set(&task->fd_table->entries[candidate].used, __ATOMIC_ACQUIRE)) {
                         new_fd = candidate;
                         break;
                     }
@@ -2772,6 +3724,7 @@ int linux_compat_unix_recv_rights(int fd, int *fds, size_t capacity,
         receiver->rights_read =
             (uint8_t)((receiver->rights_read + 1) % UNIX_RIGHTS_QUEUE);
         receiver->rights_count--;
+        __atomic_fetch_add(&receiver->in_seq, 1, __ATOMIC_RELEASE);
         if (*truncated) break;
     }
     return 0;
@@ -3322,6 +4275,7 @@ static int linux_compat_memfd_create_impl(const char *name, unsigned int flags) 
         compat_put_dec(LINUX_MEMFD_SLOTS);
         console_puts("\n");
     }
+    console_puts("[COMPAT-FULL] memfd_slots\n");
     return compat_set_errno(ENFILE);
 }
 
@@ -3555,8 +4509,19 @@ static uint64_t g_shm_cached_pages = 0;
  * 实测 -smp 2 下会在加载共享库（libselinux 等）时直接卡死，而单核正常。
  * 这段是低频路径（每次 mmap 一页一次），用一把全局自旋锁足够。 */
 static spinlock_t g_shm_lock;
-static int g_shm_lock_ready;
 uint64_t linux_compat_shm_reclaim(uint64_t want);
+
+static uint64_t shm_lock_irqsave(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&g_shm_lock);
+    return flags;
+}
+
+static void shm_unlock_irqrestore(uint64_t flags) {
+    spinlock_release(&g_shm_lock);
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+}
 
 /* ---- 共享页表条目的专用 slab ----------------------------------------
  * 为什么不用 kmalloc：内核堆是 2MB 的固定 BSS 池（HEAP_POOL_SIZE）。
@@ -3566,18 +4531,18 @@ uint64_t linux_compat_shm_reclaim(uint64_t want);
  * 所以这里从 PMM 取整页、自己切成条目，不占那块固定堆。 */
 static shm_page_t *g_shm_free_list = 0;
 
-static shm_page_t *shm_entry_alloc(void) {
-    if (!g_shm_free_list) {
-        uint64_t page = pmm_alloc_page();
-        if (!page) return 0;
-        uint8_t *base = (uint8_t *)(uintptr_t)page;
-        size_t n = PAGE_SIZE / sizeof(shm_page_t);
-        for (size_t i = 0; i < n; i++) {
-            shm_page_t *e = (shm_page_t *)(void *)(base + i * sizeof(shm_page_t));
-            e->next = g_shm_free_list;
-            g_shm_free_list = e;
-        }
+static void shm_entry_add_slab(uint64_t page) {
+    uint8_t *base = (uint8_t *)(uintptr_t)page;
+    size_t n = PAGE_SIZE / sizeof(shm_page_t);
+    for (size_t i = 0; i < n; i++) {
+        shm_page_t *e = (shm_page_t *)(void *)(base + i * sizeof(shm_page_t));
+        e->next = g_shm_free_list;
+        g_shm_free_list = e;
     }
+}
+
+static shm_page_t *shm_entry_alloc(void) {
+    if (!g_shm_free_list) return NULL;
     shm_page_t *e = g_shm_free_list;
     g_shm_free_list = e->next;
     e->next = 0;
@@ -3607,8 +4572,28 @@ static shm_page_t *shm_find(struct vfs_node *node, uint64_t index) {
 }
 
 uint64_t linux_compat_shm_lookup(struct vfs_node *node, uint64_t page_index) {
+    uint64_t flags = shm_lock_irqsave();
     shm_page_t *entry = shm_find(node, page_index);
-    return entry ? entry->phys : 0;
+    uint64_t phys = entry ? entry->phys : 0;
+    shm_unlock_irqrestore(flags);
+    return phys;
+}
+
+void linux_compat_shm_update(struct vfs_node *node, uint32_t offset,
+                             const void *data, uint32_t count) {
+    uint64_t flags = shm_lock_irqsave();
+    uint32_t done = 0;
+    while (done < count) {
+        uint64_t position = (uint64_t)offset + done;
+        uint32_t in_page = position & (PAGE_SIZE - 1);
+        uint32_t chunk = PAGE_SIZE - in_page;
+        if (chunk > count - done) chunk = count - done;
+        shm_page_t *entry = shm_find(node, position / PAGE_SIZE);
+        if (entry) memcpy((void *)(uintptr_t)(entry->phys + in_page),
+                           (const uint8_t *)data + done, chunk);
+        done += chunk;
+    }
+    shm_unlock_irqrestore(flags);
 }
 
 uint64_t linux_compat_shm_page(struct vfs_node *node, uint64_t page_index,
@@ -3616,36 +4601,54 @@ uint64_t linux_compat_shm_page(struct vfs_node *node, uint64_t page_index,
     (void)private_data;
     if (created) *created = 0;
     if (!node) return 0;
-    if (!g_shm_lock_ready) { spinlock_init(&g_shm_lock); g_shm_lock_ready = 1; }
-    spinlock_acquire(&g_shm_lock);
-    uint64_t locked_result = 0;
-    int locked_created = 0;
-#define SHM_PAGE_RETURN(v, c) do { locked_result = (v); locked_created = (c); \
-        spinlock_release(&g_shm_lock); \
-        if (created) *created = locked_created; return locked_result; } while (0)
-
+    uint64_t flags = shm_lock_irqsave();
     shm_page_t *entry = shm_find(node, page_index);
     if (entry) {
+        if (!entry->refs && g_shm_cached_pages) g_shm_cached_pages--;
         if (entry->refs != UINT32_MAX) entry->refs++;
-        SHM_PAGE_RETURN(entry->phys, 0);
+        uint64_t phys = entry->phys;
+        shm_unlock_irqrestore(flags);
+        return phys;
     }
+    uint64_t reclaim = g_shm_cached_pages > SHM_CACHE_MAX_PAGES ?
+        g_shm_cached_pages - SHM_CACHE_MAX_PAGES : 0;
+    shm_unlock_irqrestore(flags);
+    if (reclaim) (void)linux_compat_shm_reclaim(reclaim);
 
-    /* 缓存超过上限就先回收一批，避免页缓存无限增长。 */
-    if (g_shm_cached_pages > SHM_CACHE_MAX_PAGES)
-        (void)linux_compat_shm_reclaim(g_shm_cached_pages - SHM_CACHE_MAX_PAGES);
-
-    shm_page_t *fresh = shm_entry_alloc();
-    if (!fresh) SHM_PAGE_RETURN(0, 0);
+    /* VFS I/O can yield. Never hold this spinlock across I/O or PMM
+     * allocation (the latter may invoke the page-cache reclaim hook). */
     uint64_t phys = pmm_alloc_page();
-    if (!phys) { shm_entry_free(fresh); SHM_PAGE_RETURN(0, 0); }
+    if (!phys) return 0;
     memset((void *)(uintptr_t)phys, 0, PAGE_SIZE);
     uint64_t offset = page_index * PAGE_SIZE;
     if (node->size > offset) {
         uint64_t available = node->size - offset;
         uint32_t want = available > PAGE_SIZE ? PAGE_SIZE : (uint32_t)available;
-        (void)vfs_read(node, (uint32_t)offset, (void *)(uintptr_t)phys, want);
+        if (vfs_read(node, (uint32_t)offset, (void *)(uintptr_t)phys, want) != (int)want) {
+            pmm_free_page(phys);
+            return 0;
+        }
     }
 
+    flags = shm_lock_irqsave();
+    while (!g_shm_free_list) {
+        shm_unlock_irqrestore(flags);
+        uint64_t slab = pmm_alloc_page();
+        if (!slab) { pmm_free_page(phys); return 0; }
+        flags = shm_lock_irqsave();
+        shm_entry_add_slab(slab);
+    }
+    /* Another core may have populated the same page while we read it. */
+    entry = shm_find(node, page_index);
+    if (entry) {
+        if (!entry->refs && g_shm_cached_pages) g_shm_cached_pages--;
+        if (entry->refs != UINT32_MAX) entry->refs++;
+        uint64_t winner = entry->phys;
+        shm_unlock_irqrestore(flags);
+        pmm_free_page(phys);
+        return winner;
+    }
+    shm_page_t *fresh = shm_entry_alloc();
     fresh->node = node;
     fresh->index = page_index;
     fresh->phys = phys;
@@ -3653,12 +4656,15 @@ uint64_t linux_compat_shm_page(struct vfs_node *node, uint64_t page_index,
     unsigned bucket = shm_hash(node, page_index);
     fresh->next = shm_buckets[bucket];
     shm_buckets[bucket] = fresh;
-    SHM_PAGE_RETURN(phys, 1);
+    shm_unlock_irqrestore(flags);
+    if (created) *created = 1;
+    return phys;
 }
 
 void linux_compat_shm_unmap(struct vfs_node *node, uint64_t backing_offset,
                             uint64_t bytes) {
     if (!node || !bytes) return;
+    uint64_t flags = shm_lock_irqsave();
     uint64_t first = backing_offset / PAGE_SIZE;
     uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     for (uint64_t i = 0; i < pages; i++) {
@@ -3672,11 +4678,14 @@ void linux_compat_shm_unmap(struct vfs_node *node, uint64_t backing_offset,
             }
             if (entry->refs > 1) { entry->refs--; break; }
             /* 归零：保留为页缓存，等压力回收。 */
-            entry->refs = 0;
-            g_shm_cached_pages++;
+            if (entry->refs) {
+                entry->refs = 0;
+                g_shm_cached_pages++;
+            }
             break;
         }
     }
+    shm_unlock_irqrestore(flags);
 }
 
 /**
@@ -3685,6 +4694,7 @@ void linux_compat_shm_unmap(struct vfs_node *node, uint64_t backing_offset,
  * @return 实际回收的页数
  */
 uint64_t linux_compat_shm_reclaim(uint64_t want) {
+    uint64_t flags = shm_lock_irqsave();
     uint64_t freed = 0;
     for (unsigned b = 0; b < SHM_BUCKETS && (!want || freed < want); b++) {
         shm_page_t **link = &shm_buckets[b];
@@ -3698,22 +4708,45 @@ uint64_t linux_compat_shm_reclaim(uint64_t want) {
             freed++;
         }
     }
+    shm_unlock_irqrestore(flags);
     return freed;
 }
 
-static futex_slot_t *futex_find(uint32_t *address, int create) {
+static uint64_t futex_lock_irqsave(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&futex_lock);
+    return flags;
+}
+
+static void futex_unlock_irqrestore(uint64_t flags) {
+    spinlock_release(&futex_lock);
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+}
+
+/* Caller holds futex_lock: lookup, slot lifetime and waiter publication are
+ * one transaction with FUTEX_WAKE and the final value comparison. */
+static futex_slot_t *futex_find(uint32_t *address, int create, int is_private) {
     task_t *task = compat_task();
-    uint64_t pml4 = (task && task->mm) ? task->mm->pml4_phys : 0;
+    uint32_t *key_addr = address;
+    uint64_t key_pml4 = (task && task->mm) ? task->mm->pml4_phys : 0;
+    if (!is_private) {
+        uint64_t phys = vmm_virt_to_phys((uint64_t)(uintptr_t)address);
+        if (phys) {
+            key_addr = (uint32_t *)(uintptr_t)phys;
+            key_pml4 = 1; /* shared physical-address namespace */
+        }
+    }
     futex_slot_t *empty = NULL;
     for (int i = 0; i < LINUX_FUTEX_SLOTS; i++) {
-        if (futex_slots[i].address == address && futex_slots[i].pml4 == pml4)
+        if (futex_slots[i].address == key_addr && futex_slots[i].pml4 == key_pml4)
             return &futex_slots[i];
         if (!futex_slots[i].address && !empty) empty = &futex_slots[i];
     }
     if (create && empty) {
         memset(empty, 0, sizeof(*empty));
-        empty->address = address;
-        empty->pml4 = pml4;
+        empty->address = key_addr;
+        empty->pml4 = key_pml4;
         return empty;
     }
     return NULL;
@@ -3733,6 +4766,7 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
         return compat_set_errno(EINVAL);
 
     (void)address2;
+    int is_private = (operation & 128) != 0;
     int command = operation & LINUX_FUTEX_COMMAND_MASK;
     int bitset_wait = command == LINUX_FUTEX_WAIT_BITSET;
     int bitset_wake = command == LINUX_FUTEX_WAKE_BITSET;
@@ -3742,17 +4776,25 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
         bitset = LINUX_FUTEX_BITSET_MATCH_ANY;
 
     if (command == LINUX_FUTEX_WAKE || bitset_wake) {
-        futex_slot_t *slot = futex_find(address, 0);
-        if (!slot || value == 0) return 0;
+        uint64_t irq = futex_lock_irqsave();
+        futex_slot_t *slot = futex_find(address, 0, is_private);
+        if (!slot || value == 0) {
+            futex_unlock_irqrestore(irq);
+            return 0;
+        }
         uint32_t waking = 0;
+        uint32_t wake_ids[MAX_TASKS];
         for (unsigned int i = 0; i < MAX_TASKS && waking < value; i++) {
             futex_waiter_t *waiter = &slot->waiters[i];
             if (!waiter->used || waiter->woken ||
                 !(waiter->bitset & bitset))
                 continue;
-            waiter->woken = 1;
-            waking++;
+            __atomic_store_n(&waiter->woken, 1, __ATOMIC_RELEASE);
+            wake_ids[waking++] = waiter->task_id;
         }
+        futex_unlock_irqrestore(irq);
+        for (uint32_t i = 0; i < waking; i++)
+            task_wake_by_id(wake_ids[i]);
         return (int)waking;
     }
     if (command != LINUX_FUTEX_WAIT && !bitset_wait)
@@ -3782,8 +4824,17 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
         }
     }
 
-    futex_slot_t *slot = futex_find(address, 1);
-    if (!slot) return compat_set_errno(ENOMEM);
+    uint64_t irq = futex_lock_irqsave();
+    if (__atomic_load_n(address, __ATOMIC_ACQUIRE) != value) {
+        futex_unlock_irqrestore(irq);
+        return compat_set_errno(EAGAIN);
+    }
+    futex_slot_t *slot = futex_find(address, 1, is_private);
+    if (!slot) {
+        futex_unlock_irqrestore(irq);
+        console_puts("[COMPAT-FULL] futex_slots\n");
+        return compat_set_errno(ENOMEM);
+    }
     futex_waiter_t *waiter = NULL;
     for (unsigned int i = 0; i < MAX_TASKS; i++) {
         if (slot->waiters[i].used) continue;
@@ -3794,13 +4845,15 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
         waiter->bitset = bitset;
         break;
     }
+    futex_unlock_irqrestore(irq);
     if (!waiter) return compat_set_errno(EAGAIN);
     uint64_t deadline = timeout_deadline(timeout_ms);
 
     int result = 0;
+    uint32_t spins = 0;
     for (;;) {
         if (__atomic_load_n(address, __ATOMIC_ACQUIRE) != value) break;
-        if (waiter->woken) break;
+        if (__atomic_load_n(&waiter->woken, __ATOMIC_ACQUIRE)) break;
         int expired = bitset_wait && timeout ?
             (int64_t)(pit_get_ticks() - absolute_deadline) >= 0 :
             timeout_expired(timeout_ms, deadline);
@@ -3808,9 +4861,11 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
             result = compat_set_errno(ETIMEDOUT);
             break;
         }
-        task_yield();
+        if (spins++ < 2) task_yield();
+        else task_sleep_ticks(1);
     }
 
+    irq = futex_lock_irqsave();
     memset(waiter, 0, sizeof(*waiter));
     int any_waiters = 0;
     for (unsigned int i = 0; i < MAX_TASKS; i++)
@@ -3819,6 +4874,7 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
         slot->address = NULL;
         slot->pml4 = 0;
     }
+    futex_unlock_irqrestore(irq);
     return result;
 }
 

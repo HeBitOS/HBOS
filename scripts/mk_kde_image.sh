@@ -15,12 +15,12 @@
 #
 # usage: scripts/mk_kde_image.sh [rootfs] [out.img]
 #        scripts/mk_kde_image.sh --reproducible      (byte-identical runs)
-# env:   KDE_IMG_SIZE  disk image size (default 2048M)
+# env:   KDE_IMG_SIZE  disk image size (default 3072M)
 set -euo pipefail
 
 ROOTFS=build/tmp/kwin_root
 OUT=build/hbos-kde-chromium.img
-IMG_SIZE=${KDE_IMG_SIZE:-2048M}   # disk image size; KDE_IMG_SIZE overrides for tests
+IMG_SIZE=${KDE_IMG_SIZE:-3072M}   # disk image size; KDE_IMG_SIZE overrides for tests
 FS_BLOCK_SIZE=4096
 FS_INODE_SIZE=256
 FS_INODES=131072
@@ -33,6 +33,9 @@ REPRODUCIBLE=0
 REQUIRED=(
     usr/bin/kde_session.sh
     usr/bin/start_kde_chromium.sh
+    usr/bin/fastfetch
+    usr/bin/neofetch
+    usr/bin/uname
     usr/bin/plasmashell
     usr/bin/konsole
     usr/lib/chromium/chromium
@@ -64,6 +67,92 @@ cd "$(dirname "$0")/.."
 
 # ---- 1. rootfs sanity ------------------------------------------------------
 [ -d "$ROOTFS" ] || die "rootfs 目录不存在: $ROOTFS"
+
+# 宿主文件系统是否允许改文件时间戳。本仓库可能常驻 NTFS（ntfs3），它一律
+# 对 utimensat 返回 EPERM，于是：
+#   - cp -a          的"保留时间戳"失败 -> 整条命令非 0 -> set -e 中止
+#   - dpkg-deb --extract 内部 tar 同样失败 -> 打包直接报错
+# 镜像内文件时间戳对 guest 没有任何影响，所以探测一次后走不保留时间戳的路径。
+if probe="$ROOTFS/.hbos-utime-probe" && : > "$probe" 2>/dev/null &&
+   touch -m -d @1000000000 "$probe" 2>/dev/null; then
+    TIMESTAMP_OK=1
+else
+    TIMESTAMP_OK=0
+    printf '[rootfs] 宿主拒绝 utimensat（如 ntfs3）：不保留时间戳\n'
+fi
+rm -f "$ROOTFS/.hbos-utime-probe"
+
+# 覆盖复制目录树（保留权限位；时间戳视宿主能力而定）。
+copy_tree() {
+    if [ "$TIMESTAMP_OK" -eq 1 ]; then
+        cp -a "$1" "$2"
+    else
+        cp -R --preserve=mode "$1" "$2"
+    fi
+}
+
+# 解包 deb 到 rootfs。dpkg-deb --extract 在不能 utime 的宿主上会整体失败，
+# 改走 tar 管道并显式 --touch（不改时间）+ -p（保留权限位）。
+extract_deb() {
+    if [ "$TIMESTAMP_OK" -eq 1 ]; then
+        dpkg-deb --extract "$1" "$2"
+    else
+        dpkg-deb --fsys-tarfile "$1" | tar -x -p --touch -C "$2" -f -
+    fi
+}
+
+copy_tree scripts/kde-rootfs/. "$ROOTFS/"
+rm -rf "$ROOTFS/opt/apps/io.github.msojocs.bilibili" "$ROOTFS/usr/share/doc/io.github.msojocs.bilibili"
+rm -f "$ROOTFS/usr/bin/bilibili" \
+      "$ROOTFS/usr/share/applications/io.github.msojocs.bilibili.desktop" \
+      "$ROOTFS/usr/share/icons/hicolor/scalable/apps/io.github.msojocs.bilibili.svg"
+chmod 0755 "$ROOTFS/usr/bin/fastfetch" "$ROOTFS/usr/bin/neofetch"
+for f in "${REQUIRED[@]}"; do
+    [ -e "$ROOTFS/$f" ] || die "KDE rootfs 缺少必需文件: $f"
+done
+for f in usr/bin/fastfetch usr/bin/neofetch usr/bin/uname; do
+    [ -x "$ROOTFS/$f" ] || die "KDE rootfs 命令不可执行: $f"
+done
+[ -d "$ROOTFS/usr/share/icons/breeze_cursors/cursors" ] || die "KDE rootfs 缺少 breeze_cursors 光标主题"
+mkdir -p "$ROOTFS/usr/share/icons/default"
+printf '[Icon Theme]\nInherits=breeze_cursors\n' > "$ROOTFS/usr/share/icons/default/index.theme"
+printf '[rootfs] KDE Breeze cursor theme active (breeze_cursors)\n'
+if [ -d /usr/share/icons/Adwaita/cursors ]; then
+    mkdir -p "$ROOTFS/usr/share/icons"
+    rm -rf "$ROOTFS/usr/share/icons/Adwaita"
+    copy_tree /usr/share/icons/Adwaita "$ROOTFS/usr/share/icons/Adwaita"
+fi
+if [ -f /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc ]; then
+    install -D -m 0644 /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc \
+        "$ROOTFS/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+else
+    die "缺少 Noto CJK 字体: /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
+fi
+gcc -O2 tests/linux_sqlite.c -o "$ROOTFS/usr/bin/hbos-sqlite-test" \
+    -L"$ROOTFS/usr/lib/x86_64-linux-gnu" \
+    -Wl,-rpath-link,"$ROOTFS/usr/lib/x86_64-linux-gnu" -l:libsqlite3.so.0
+${CC:-cc} -O2 -pthread -DTHREADS=8 -DITERATIONS=10000 \
+    '-DPTHREAD_TEST_LABEL="HBOS_GLIBC_PTHREAD"' \
+    tests/linux_musl_pthread.c -lm -o "$ROOTFS/usr/bin/hbos-pthread-test"
+${CC:-cc} -O2 -pthread tests/linux_smp_vm.c -o "$ROOTFS/usr/bin/hbos-smp-vm-test"
+${CC:-cc} -O2 -pthread tests/linux_loopback.c -o "$ROOTFS/usr/bin/hbos-loopback-test"
+${CC:-cc} -O2 -pthread tests/linux_loopback_epoll.c \
+    -o "$ROOTFS/usr/bin/hbos-loopback-epoll-test"
+[ -x "$ROOTFS/usr/bin/hbos-loopback-epoll-test" ] || \
+    die "无法创建 guest epoll 回归探针"
+${CC:-cc} -O2 tests/linux_dns.c -o "$ROOTFS/usr/bin/hbos-dns-test"
+${CC:-cc} -O2 tests/linux_netlink.c -o "$ROOTFS/usr/bin/hbos-netlink-test"
+${CC:-cc} -O2 tests/linux_clear_child_tid_kill.c \
+    -o "$ROOTFS/usr/bin/hbos-clear-child-tid-kill-test"
+${CC:-cc} -O2 tests/linux_alsa_pcm.c -L"$ROOTFS/usr/lib/x86_64-linux-gnu" \
+    -Wl,-rpath-link,"$ROOTFS/usr/lib/x86_64-linux-gnu" \
+    -l:libasound.so.2 -o "$ROOTFS/usr/bin/hbos-alsa-test"
+if [ -f build/tmp/xdg-shell-server-protocol.c ] && [ -f build/tmp/xdg-shell-server-protocol.h ]; then
+    ${CC:-cc} -O2 -Ibuild/tmp tools/hbos_wl_fb.c build/tmp/xdg-shell-server-protocol.c \
+        -L"$ROOTFS/usr/lib/x86_64-linux-gnu" \
+        -Wl,-rpath-link,"$ROOTFS/usr/lib/x86_64-linux-gnu" \
+        -l:libwayland-server.so.0 -o "$ROOTFS/usr/bin/hbos_wl_fb"
+fi
 ROOTFS_ABS=$(readlink -f "$ROOTFS")
 OUT_ABS=$(readlink -f "$(dirname "$OUT")")/$(basename "$OUT")
 case "$OUT_ABS/" in

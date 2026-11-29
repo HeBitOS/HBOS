@@ -190,6 +190,13 @@ int elf64_load_and_exec(const uint8_t *data, size_t size,
 int elf64_load_vfs_and_exec(struct vfs_node *node,
                             char *const argv[], char *const envp[]);
 
+/** Load a script interpreter while preserving the script and original args. */
+int elf64_load_vfs_and_exec_script(struct vfs_node *interpreter,
+                                   const char *interpreter_path,
+                                   const char *interpreter_arg,
+                                   const char *script_path,
+                                   char *const argv[], char *const envp[]);
+
 /** 记录下一次 exec 的绝对路径（仅对紧随其后的 execve 生效）。 */
 void elf_set_exec_path(const char *path);
 

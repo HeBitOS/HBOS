@@ -32,6 +32,7 @@
  *         TASK_NGROUPS_MAX            任务NGROUPS
  *   函数  task_init                （待补）
  *         task_create_ring3        （待补）
+ *         task_start               发布已初始化的新用户任务
  *         task_exec_inherit        execve 语义：把当前任务"应当由 e…
  *         task_yield               （待补）
  *         task_exit                execve 语义：把当前任务"应当由 e…
@@ -104,6 +105,7 @@ typedef struct vm_area {
     uint64_t end;
     uint32_t backing_type;
     uint32_t backing_id;
+    uint32_t prot;
     uint64_t backing_offset;
     vfs_node_t *backing_node;
     struct vm_area *next;
@@ -112,12 +114,37 @@ typedef struct vm_area {
 typedef struct {
     uint32_t refs;
     bool owns_pml4;
+    uint32_t mutation_owner;
+    uint32_t mutation_depth;
     vm_area_t *areas;
     uint64_t pml4_phys;
     uint64_t user_heap_start;
     uint64_t user_brk;
     uint64_t user_heap_limit;
+    uint64_t rss_pages;
+    uint64_t peak_rss_pages;
 } task_mm_t;
+
+static inline void task_mm_rss_add(task_mm_t *mm, uint64_t pages) {
+    if (!mm || !pages) return;
+    uint64_t cur = __atomic_add_fetch(&mm->rss_pages, pages, __ATOMIC_RELAXED);
+    uint64_t peak = __atomic_load_n(&mm->peak_rss_pages, __ATOMIC_RELAXED);
+    while (cur > peak &&
+           !__atomic_compare_exchange_n(&mm->peak_rss_pages, &peak, cur, 0,
+                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+static inline void task_mm_rss_sub(task_mm_t *mm, uint64_t pages) {
+    if (!mm || !pages) return;
+    uint64_t old = __atomic_load_n(&mm->rss_pages, __ATOMIC_RELAXED);
+    for (;;) {
+        uint64_t next = (old > pages) ? (old - pages) : 0;
+        if (__atomic_compare_exchange_n(&mm->rss_pages, &old, next, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+}
 
 /*
  * Versioned userspace request for the lightweight clone fast path.  Fixed
@@ -143,6 +170,7 @@ typedef struct {
 typedef struct {
     uint64_t rip;
     uint64_t rsp;
+
     uint64_t rflags;
     uint64_t rdi;
     uint64_t rsi;
@@ -169,12 +197,12 @@ typedef struct {
 // ============================================================
 
 #define TASK_NAME_MAX 32
-/* 8KB 内核栈在 Chromium 这类深层调用链（vfs->socket->epoll 一路向下）
+/* 8KB 内核栈在 Chromium/Electron 这类深层调用链（vfs->socket->epoll 一路向下）
  * 上必然溢出：溢出向下写，正好砸穿相邻任务的栈（栈区连续分配），
  * 表现为"切换帧内容变成 {0,3,8,...}"、iret 到 RIP=0x3 的 #UD 整机
- * panic。64 任务 x 32KB = 2MB，代价可接受。 */
+ * panic。512 任务 x 32KB = 16MB，供桌面浏览器及其多进程服务留足槽位。 */
 #define TASK_STACK_SIZE (32 * 1024)
-#define MAX_TASKS 128
+#define MAX_TASKS 512
 #define PIT_DEFAULT_FREQUENCY_HZ 100U
 #define TASK_USER_HEAP_START 0x0000002000000000ULL
 /* 用户态 brk 堆上限。原来 64 MiB：Chromium 这类程序的主 arena 会超出，
@@ -203,9 +231,13 @@ typedef struct task {
     uint32_t id;
     char name[TASK_NAME_MAX];
     char exe_path[128];   /**< /proc/<pid>/exe 的真实路径（空=未知） */
+    char pending_exec_path[128]; /**< 当前任务正在 exec 的目标路径 */
     task_state_t state;
     uint8_t prio;              /**< 就绪优先级：数值越小越高；同值先来后到 */
     sched_node_t snode;        /**< 就绪队列节点（每任务一个，空间 O(N)） */
+    struct task *wake_next;     /**< 无锁跨核唤醒栈链表节点 */
+    volatile uint32_t wake_pending; /**< 已挂入目标核唤醒栈 */
+    volatile uint64_t sleep_until_tick; /**< 定时睡眠唤醒节拍（0=未睡眠） */
     uint32_t dep_id;           /**< 前置任务 id（0=无）；未完成时本任务不参与调度 */
     uint8_t  parallel_width;   /**< 期望并行宽度（1=单线程；>1 表示有并行工作可铺开） */
     uint8_t  cpu;              /**< 当前所在核心（0..MAX_CPUS-1） */
@@ -215,6 +247,14 @@ typedef struct task {
 
     // Saved stack pointer (RSP) — when task yields
     uint64_t rsp;
+
+    /* exec may temporarily use a new page table while disk I/O yields.
+     * Preserve that kernel continuation, including its preemption depth. */
+    uint64_t resume_pml4;
+    uint64_t last_syscall_nr;
+    uint64_t last_syscall_a0;
+    int resume_preempt_depth;
+    uint32_t on_cpu; /**< Reserved until the previous stack is fully saved. */
 
     // FXSAVE/FXRSTOR area (512 bytes, 16-byte aligned) — x87/MMX/SSE state,
     // saved/restored on every task_switch(). Points into task_fpu_state[]
@@ -229,8 +269,10 @@ typedef struct task {
     void (*entry)(void *arg);
     void *arg;
     int exit_status;
+    int kernel_errno;
     uint32_t parent_id;
     uint32_t child_id;
+    uint64_t child_peak_rss_pages;
 
     // Link for round-robin list
     struct task *next;
@@ -320,6 +362,9 @@ typedef struct task {
 // ============================================================
 
 // Initialize the task scheduler
+task_mm_t *task_mm_lock_current(void);
+void task_mm_unlock(task_mm_t **mm);
+
 void task_init(void);
 
 // Create a new task with given name, entry function, and argument
@@ -336,16 +381,24 @@ int task_create_ring3_as(const char *name, uint64_t user_entry,
 int task_create_ring3_full(const char *name, uint64_t user_entry,
                            uint64_t user_stack, uint64_t user_argc,
                            uint64_t user_argv, uint64_t pml4_phys);
+/* full returns an unstarted task so exec can install inherited state first. */
+void task_start(int id);
 /* A nonzero pml4_phys is transferred to task_create_ring3_full, including
  * failure paths; callers must not destroy it after the call. */
 
 /* execve 语义：把当前任务"应当由 exec 继承"的状态（父进程/进程组/会话/非
  * CLOEXEC 的 fd 表）交给刚加载好的新任务 new_id，随后调用者应当 task_exit()。
  * HBOS 的 exec 是"建新任务 + 老任务退出"，没有这一步新进程会丢掉全部 fd。 */
-void task_exec_inherit(int new_id);
+int task_exec_inherit(int new_id);
 
 // Cooperative yield — switch to next ready task
 void task_yield(void);
+void task_yield_if_runnable(void);
+void task_sleep_ticks(uint64_t ticks);
+void task_wake_by_id(uint32_t tid);
+int task_set_affinity(int pid, uint64_t mask);
+uint64_t task_get_affinity(int pid);
+int task_handle_demand_fault(uint64_t fault_addr, uint64_t err_code);
 
 // Terminate the current task
 void task_exit(void);
@@ -354,6 +407,8 @@ int task_wait(uint32_t id, int *status);
 int task_wait_child(int32_t pid, int options, int *out_wstatus,
                     uint32_t *out_pid);
 int task_kill(uint32_t id, int sig);
+int task_has_pending_signal(void);
+int task_cpu_uses_pml4(int cpu, uint64_t pml4_phys);
 int task_kill_pgrp(uint32_t pgid, int sig);          /* 向进程组发信号；返回送达数 */
 int task_setpgid(uint32_t pid, uint32_t pgid);       /* 0/-errno */
 int task_setsid(void);                               /* 新 sid 或 -errno */

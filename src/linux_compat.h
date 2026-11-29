@@ -203,11 +203,26 @@ int linux_compat_unix_getpeername(int fd, void *address, uint32_t *length);
 long linux_compat_unix_send(int fd, const void *buffer, size_t count,
                             int flags);
 long linux_compat_unix_recv(int fd, void *buffer, size_t count, int flags);
+int linux_compat_netlink_socket(int type, int protocol);
+int linux_compat_netlink_is(int fd);
+int linux_compat_netlink_bind(int fd, const void *address, size_t length);
+int linux_compat_netlink_name(int fd, void *address, uint32_t *length);
+long linux_compat_netlink_sendto(int fd, const void *buffer, size_t count,
+                                 int flags, const void *address,
+                                 size_t address_length);
+long linux_compat_netlink_recvfrom(int fd, void *buffer, size_t count,
+                                   int flags, void *address,
+                                   uint32_t *address_length);
 int linux_compat_unix_getsockopt(int fd, int level, int option,
                                  void *value, uint32_t *length);
 int linux_compat_unix_setsockopt(int fd, int level, int option,
                                  const void *value, uint32_t length);
 int linux_compat_unix_shutdown(int fd, int how);
+int linux_compat_loopback_bind(int fd, uint16_t port);
+int linux_compat_loopback_connect(int fd, uint16_t port);
+int linux_compat_loopback_name(int fd, int peer, void *address,
+                               uint32_t *length);
+int linux_compat_is_loopback_socket(int fd);
 int linux_compat_unix_send_rights(int fd, const int *fds, size_t count);
 int linux_compat_unix_recv_rights(int fd, int *fds, size_t capacity,
                                   size_t *received, int *truncated);
@@ -269,6 +284,8 @@ int linux_compat_memfd_retain_map(uint32_t backing_id);
 uint64_t linux_compat_shm_page(struct vfs_node *node, uint64_t page_index,
                                void *private_data, int *created);
 uint64_t linux_compat_shm_lookup(struct vfs_node *node, uint64_t page_index);
+void linux_compat_shm_update(struct vfs_node *node, uint32_t offset,
+                             const void *data, uint32_t count);
 void linux_compat_shm_unmap(struct vfs_node *node, uint64_t backing_offset,
                             uint64_t bytes);
 

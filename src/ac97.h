@@ -1,6 +1,6 @@
 /**
  * @file    ac97.h
- * @brief   导出 3 个接口（0 类型 / 0 宏 / 3 函数）
+ * @brief   导出 4 个接口（0 类型 / 0 宏 / 4 函数）
  *
  * @layer   drivers
  * @owner   src/
@@ -10,7 +10,8 @@
  * 被依赖  见 docs/agents/ 对应子系统地图
  *
  * 索引头文件
- *   函数  ac97_init        探测 PCI 总线上的 AC97 声卡（c…
+ *   函数  ac97_stream_write  固定格式 PCM 流式写入
+ *         ac97_init        探测 PCI 总线上的 AC97 声卡（c…
  *         ac97_present     是否已经找到并初始化好 AC97 控制器
  *         ac97_play_pcm16  限制，真正的重采样是单独的工作量
  */
@@ -41,5 +42,8 @@ int ac97_present(void);
  * @return 成功返回 0，参数非法/超出容量/未初始化返回 -1
  */
 int ac97_play_pcm16(const int16_t *samples, uint32_t frame_count, int channels);
+
+/** Write 48 kHz stereo S16_LE PCM through a DMA bounce buffer. */
+int ac97_stream_write(const void *data, uint32_t bytes);
 
 #endif

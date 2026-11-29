@@ -26,6 +26,7 @@
 #include <stddef.h>
 
 #include "pmm.h"
+#include "../smp.h"
 #include "../graphics/graphics.h"
 
 // ============================================================
@@ -95,13 +96,19 @@ static bool      g_pmm_ready = false;   /**< PMM 是否已初始化 */
 static uint16_t *g_page_refs = NULL;    /**< 每物理页引用计数（COW/共享映射） */
 static volatile uint32_t g_pmm_lock;
 
-static void pmm_lock(void) {
-    while (__sync_lock_test_and_set(&g_pmm_lock, 1U))
+static uint64_t pmm_lock(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    while (__sync_lock_test_and_set(&g_pmm_lock, 1U)) {
+        smp_tlb_poll();
         __asm__ volatile("pause");
+    }
+    return flags;
 }
 
-static void pmm_unlock(void) {
+static void pmm_unlock(uint64_t flags) {
     __sync_lock_release(&g_pmm_lock);
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
 }
 
 // ============================================================
@@ -386,16 +393,16 @@ uint64_t pmm_alloc_page(void) {
         if (g_reclaim_hook) (void)g_reclaim_hook(0);
         if (g_free_pages == 0) return 0;   /* 回收后仍然不够 → ENOMEM */
     }
-    pmm_lock();
+    uint64_t irq_flags = pmm_lock();
     int64_t idx = bitmap_find_first();
     if (idx < 0) {
-        pmm_unlock();
+        pmm_unlock(irq_flags);
         return 0;
     }
     bitmap_set((size_t)idx);
     g_page_refs[idx] = 1;
     g_free_pages--;
-    pmm_unlock();
+    pmm_unlock(irq_flags);
     return (uint64_t)idx << PAGE_SHIFT;
 }
 
@@ -407,7 +414,7 @@ void pmm_free_page(uint64_t phys_addr) {
     if (!g_pmm_ready || phys_addr == 0) return;
     uint64_t page = phys_addr >> PAGE_SHIFT;
     if (page >= g_total_pages) return;
-    pmm_lock();
+    uint64_t irq_flags = pmm_lock();
     if (bitmap_test((size_t)page) && g_page_refs[page] > 0) {
         g_page_refs[page]--;
         if (!g_page_refs[page]) {
@@ -415,7 +422,7 @@ void pmm_free_page(uint64_t phys_addr) {
             g_free_pages++;
         }
     }
-    pmm_unlock();
+    pmm_unlock(irq_flags);
 }
 
 int pmm_retain_page(uint64_t phys_addr) {
@@ -423,14 +430,14 @@ int pmm_retain_page(uint64_t phys_addr) {
         return -1;
     uint64_t page = phys_addr >> PAGE_SHIFT;
     if (page >= g_total_pages) return -1;
-    pmm_lock();
+    uint64_t irq_flags = pmm_lock();
     if (!bitmap_test((size_t)page) || !g_page_refs[page] ||
         g_page_refs[page] == UINT16_MAX) {
-        pmm_unlock();
+        pmm_unlock(irq_flags);
         return -1;
     }
     g_page_refs[page]++;
-    pmm_unlock();
+    pmm_unlock(irq_flags);
     return 0;
 }
 
@@ -439,9 +446,9 @@ uint16_t pmm_page_refcount(uint64_t phys_addr) {
         return 0;
     uint64_t page = phys_addr >> PAGE_SHIFT;
     if (page >= g_total_pages) return 0;
-    pmm_lock();
+    uint64_t irq_flags = pmm_lock();
     uint16_t refs = bitmap_test((size_t)page) ? g_page_refs[page] : 0;
-    pmm_unlock();
+    pmm_unlock(irq_flags);
     return refs;
 }
 
@@ -452,10 +459,10 @@ uint16_t pmm_page_refcount(uint64_t phys_addr) {
  */
 uint64_t pmm_alloc_blocks(size_t count) {
     if (!g_pmm_ready || count == 0) return 0;
-    pmm_lock();
+    uint64_t irq_flags = pmm_lock();
     int64_t idx = bitmap_find_blocks(count);
     if (idx < 0) {
-        pmm_unlock();
+        pmm_unlock(irq_flags);
         return 0;
     }
     for (size_t i = 0; i < count; i++) {
@@ -463,8 +470,53 @@ uint64_t pmm_alloc_blocks(size_t count) {
         g_page_refs[idx + i] = 1;
     }
     g_free_pages -= count;
-    pmm_unlock();
+    pmm_unlock(irq_flags);
     return (uint64_t)idx << PAGE_SHIFT;
+}
+
+uint64_t pmm_alloc_aligned_blocks(size_t count, size_t align_pages) {
+    if (!g_pmm_ready || count == 0) return 0;
+    if (align_pages <= 1) return pmm_alloc_blocks(count);
+    if (count == 512 && align_pages == 512) {
+        uint64_t irq_flags = pmm_lock();
+        size_t total_words = (size_t)(g_total_pages >> WORD_SHIFT);
+        for (size_t w = 8; w + 8 <= total_words; w += 8) {
+            if ((bitmap_word(w)     | bitmap_word(w + 1) |
+                 bitmap_word(w + 2) | bitmap_word(w + 3) |
+                 bitmap_word(w + 4) | bitmap_word(w + 5) |
+                 bitmap_word(w + 6) | bitmap_word(w + 7)) == 0ULL) {
+                size_t idx = w << WORD_SHIFT;
+                if (idx + 512 > g_total_pages) break;
+                uint64_t *bwords = (uint64_t *)g_bitmap;
+                for (size_t j = 0; j < 8; j++) bwords[w + j] = ~0ULL;
+                for (size_t i = 0; i < 512; i++) g_page_refs[idx + i] = 1;
+                g_free_pages -= 512;
+                pmm_unlock(irq_flags);
+                return (uint64_t)idx << PAGE_SHIFT;
+            }
+        }
+        pmm_unlock(irq_flags);
+        return 0;
+    }
+    uint64_t irq_flags = pmm_lock();
+    size_t step = align_pages;
+    for (size_t start = step; start + count <= g_total_pages; start += step) {
+        bool ok = true;
+        for (size_t i = 0; i < count; i++) {
+            if (bitmap_test(start + i)) { ok = false; break; }
+        }
+        if (ok) {
+            for (size_t i = 0; i < count; i++) {
+                bitmap_set(start + i);
+                g_page_refs[start + i] = 1;
+            }
+            g_free_pages -= count;
+            pmm_unlock(irq_flags);
+            return (uint64_t)start << PAGE_SHIFT;
+        }
+    }
+    pmm_unlock(irq_flags);
+    return 0;
 }
 
 /**
@@ -474,7 +526,7 @@ void pmm_free_blocks(uint64_t phys_addr, size_t count) {
     if (!g_pmm_ready || phys_addr == 0 || count == 0) return;
     uint64_t start_page = phys_addr >> PAGE_SHIFT;
     if (start_page + count > g_total_pages) return;
-    pmm_lock();
+    uint64_t irq_flags = pmm_lock();
     for (size_t i = 0; i < count; i++) {
         size_t page = (size_t)(start_page + i);
         if (bitmap_test(page) && g_page_refs[page] > 0) {
@@ -485,7 +537,7 @@ void pmm_free_blocks(uint64_t phys_addr, size_t count) {
             }
         }
     }
-    pmm_unlock();
+    pmm_unlock(irq_flags);
 }
 
 /**
@@ -498,7 +550,7 @@ void pmm_reserve_region(uint64_t base, uint64_t length) {
     uint64_t end = (base + length + PAGE_SIZE - 1) >> PAGE_SHIFT;
     if (start >= g_total_pages) return;
     if (end > g_total_pages) end = g_total_pages;
-    pmm_lock();
+    uint64_t irq_flags = pmm_lock();
     for (uint64_t p = start; p < end; p++) {
         if (!bitmap_test((size_t)p)) {
             bitmap_set((size_t)p);
@@ -506,7 +558,7 @@ void pmm_reserve_region(uint64_t base, uint64_t length) {
             g_free_pages--;
         }
     }
-    pmm_unlock();
+    pmm_unlock(irq_flags);
 }
 
 /** 获取总物理内存（字节） */
@@ -514,9 +566,9 @@ uint64_t pmm_get_total_mem(void) { return g_total_mem; }
 
 /** 获取空闲物理内存（字节） */
 uint64_t pmm_get_free_mem(void)  {
-    pmm_lock();
+    uint64_t irq_flags = pmm_lock();
     uint64_t free_pages = g_free_pages;
-    pmm_unlock();
+    pmm_unlock(irq_flags);
     return free_pages << PAGE_SHIFT;
 }
 

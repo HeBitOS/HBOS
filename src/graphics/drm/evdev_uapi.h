@@ -129,6 +129,7 @@ typedef struct {
 #define REL_Z       0x02
 #define REL_HWHEEL  0x06
 #define REL_WHEEL   0x08
+#define REL_WHEEL_HI_RES 0x0b
 
 /* 绝对轴（本实现不产生，只回应 libinput 的探测） */
 #define ABS_X       0x00

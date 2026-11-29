@@ -73,6 +73,7 @@ uint16_t pmm_page_refcount(uint64_t phys_addr);
 // Allocate a contiguous region of physical pages
 // Returns physical base address
 uint64_t pmm_alloc_blocks(size_t count);
+uint64_t pmm_alloc_aligned_blocks(size_t count, size_t align_pages);
 
 // Free a contiguous region
 void pmm_free_blocks(uint64_t phys_addr, size_t count);

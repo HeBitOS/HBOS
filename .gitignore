@@ -18,6 +18,7 @@ tools/__pycache__/
 build-compat/
 HPT-server/
 scripts/__pycache__/
+scripts/node_modules/
 .zcode/
 # inflate 差分测试的生成向量（约 20 MB，由 make inflate-bench 生成）
 tests/host/vectors/

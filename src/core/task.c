@@ -3,8 +3,8 @@
  * @brief   协作式多任务调度器 — 轮转调度 (Round-Robin)
  *
  * 实现一个简单的协作式多任务系统:
- *   - 最多 64 个任务 (MAX_TASKS)，覆盖内容壳与 KDE 基础线程负载
- *   - 每个任务 8KB 栈 (TASK_STACK_SIZE)
+ *   - 最多 MAX_TASKS 个任务
+ *   - 每个任务 32KB 栈 (TASK_STACK_SIZE)
  *   - 轮转调度: 按循环链表顺序选择下一个 READY 任务
  *   - 协作式: 任务通过 task_yield() 主动让出 CPU
  *
@@ -35,7 +35,9 @@
 #include "preempt.h"
 #include "../smp.h"
 #include "../linux_compat.h"
+#include "../vfs.h"
 #include "../fcntl.h"
+#include "../errno.h"
 #include "../user/ldso.h"
 
 static void task_sig_deliver(task_t *task);
@@ -48,7 +50,7 @@ static void task_sig_deliver(task_t *task);
 // ============================================================
 
 /** 上下文切换: 保存当前 RSP，加载下一个 RSP */
-extern void task_switch(uint64_t *prev_rsp, uint64_t *next_rsp, void *prev_fpu, void *next_fpu);
+extern void task_switch(uint64_t *prev_rsp, uint64_t *next_rsp, void *prev_fpu, void *next_fpu, uint32_t *prev_on_cpu);
 
 /** 新任务入口蹦床: pop arg → pop entry → call entry(arg) → task_exit() */
 extern void task_entry_trampoline(void);
@@ -81,6 +83,7 @@ static uint32_t next_id = 0;                 /**< 下一个任务 ID */
 static task_t *cpu_current[MAX_CPUS];
 static sched_queue_t cpu_ready[MAX_CPUS];
 static task_t *cpu_idle[MAX_CPUS];
+static task_t *remote_wake_head[MAX_CPUS];
 static int cpu_ready_inited;
 static volatile int aps_released;
 
@@ -140,6 +143,71 @@ static sched_queue_t *ready_slot(void) { return &cpu_ready[my_cpu()]; }
 
 /* 就绪：入队到该任务所属核心（不是"当前核心"——被窃取/迁移过之后两者
  * 可能不同）。已在队里就不重复入队。 */
+/**
+ * @brief 把节点放进"目标核"的就绪队列，必要时先拿对方队列的锁
+ *
+ * 就绪队列是**每核私有**的链表，pick_from_cpu()/偷取路径都只在持有该核
+ * 调度锁时才动它。而 sched_mark_ready() 常常只持有**本核**调度锁（跨核
+ * 唤醒时目标队列是别人的），于是两个核可能同时 push 同一条链表，
+ * prev/next 被写乱 → 之后 pick 出来的 TASK_OF_NODE 是野指针 → 两个核
+ * 跑同一个任务、共用同一份栈。
+ *
+ * 实测形态（SMP=4）：AP 的 idle 任务在打印 `[IDLE-WAKE] cpu=` 途中
+ * `call *0x108(%r9)` 跳到非规范地址（#GP），寄存器里躺着 .rodata 的
+ * 字符串指针 —— 典型的"栈/寄存器被另一个核踩了"。
+ *
+ * 这里用有限次自旋的 trylock：抢不到就等一会，绝不无限阻塞，避免
+ * "两个核各持自己的锁、互等对方"的 ABBA 死锁。
+ */
+static int schedq_push_ready(task_t *t) {
+    int me = my_cpu();
+    if (t->cpu >= MAX_CPUS) t->cpu = 0;
+    if (t->cpu == (uint8_t)me)
+        return schedq_push(&cpu_ready[me], &t->snode, t->prio);
+    int target = t->cpu;
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&t->wake_pending, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 0;
+
+    /* Cross-CPU wakeups use an MPSC stack. Only the destination CPU mutates
+     * its runqueue, under its scheduler lock; never corrupt it after a failed
+     * trylock. wake_pending coalesces duplicate wakeups for the same task. */
+    task_t *head = __atomic_load_n(&remote_wake_head[target], __ATOMIC_ACQUIRE);
+    do {
+        t->wake_next = head;
+    } while (!__atomic_compare_exchange_n(&remote_wake_head[target], &head, t, 0,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    extern void smp_send_reschedule(int cpu);
+    smp_send_reschedule(target);
+    return 0;
+}
+
+/* Called with this CPU's scheduler lock held. */
+static void sched_drain_remote_wakes(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return;
+    task_t *list = __atomic_exchange_n(&remote_wake_head[cpu], NULL,
+                                        __ATOMIC_ACQ_REL);
+    while (list) {
+        task_t *t = list;
+        list = t->wake_next;
+        t->wake_next = NULL;
+
+        int target = t->cpu < MAX_CPUS ? t->cpu : 0;
+        if (target == cpu && t == cpu_current[cpu]) {
+            if (t->state == TASK_READY) t->state = TASK_RUNNING;
+        } else if (target == cpu && t->state == TASK_READY && !t->snode.queued) {
+            (void)schedq_push(&cpu_ready[cpu], &t->snode, t->prio);
+        }
+
+        __atomic_store_n(&t->wake_pending, 0, __ATOMIC_RELEASE);
+        /* Affinity may have changed while this wake was in flight. Re-route
+         * after clearing the old pending bit so the new target gets a node. */
+        if (target != cpu && t->state == TASK_READY && !t->snode.queued)
+            (void)schedq_push_ready(t);
+    }
+}
+
 static void sched_mark_ready(task_t *t) {
     if (!t) return;
     if (sched_trace_on) smp_trace_mark("ready", t);
@@ -153,7 +221,7 @@ static void sched_mark_ready(task_t *t) {
      * 取出来必然被跳过 → 队列非空却返回 NULL → 调度器判定"无任务可跑"，
      * 整个核空转（实测 -smp 2 下 [PICK-FAIL] qcount=1 curid=1 就是这个）。 */
     if (t == cpu_current[t->cpu]) return;
-    int pushed = (schedq_push(&cpu_ready[t->cpu], &t->snode, t->prio) == 0);
+    int pushed = (schedq_push_ready(t) == 0);
     if (0 && pushed) {
         /* 跨核唤醒必须叫醒目标核。
          *
@@ -177,6 +245,7 @@ static void sched_mark_running(task_t *t) {
         if (t->cpu >= MAX_CPUS) t->cpu = 0;
         (void)schedq_remove(&cpu_ready[t->cpu], &t->snode);
     }
+    __atomic_store_n(&t->on_cpu, 1, __ATOMIC_RELAXED);
     t->state = TASK_RUNNING;
 }
 
@@ -190,19 +259,24 @@ static void sched_mark_dead(task_t *t) {
     t->state = TASK_TERMINATED;
 }
 
-/** 预分配的栈空间: 64 个任务 × 8KB = 512KB */
+/** 预分配的栈空间：MAX_TASKS 个任务 × TASK_STACK_SIZE。 */
 static char task_stacks[MAX_TASKS][TASK_STACK_SIZE]
     __attribute__((aligned(16)));
 
-/** 每任务 FXSAVE/FXRSTOR 区域: 64 个任务 × 512 字节，16 字节对齐（FXSAVE 硬性要求）。 */
-static uint8_t task_fpu_state[MAX_TASKS][512]
-    __attribute__((aligned(16)));
+/** 全局 XSAVE 特性掩码（0=仅 FXSAVE；非 0=AVX/AVX-512 XSAVE64/XRSTOR64）。 */
+uint32_t g_cpu_xsave_mask = 0;
+
+/** 每任务 XSAVE/FXSAVE 区域（2688B 覆盖 x87+SSE+AVX+AVX-512，64 字节对齐）。 */
+#define TASK_FPU_AREA_SIZE 2688
+static uint8_t task_fpu_state[MAX_TASKS][TASK_FPU_AREA_SIZE]
+    __attribute__((aligned(64)));
 static fd_table_t task_fd_tables[MAX_TASKS];
 static task_mm_t task_memory_spaces[MAX_TASKS];
 static uint64_t retired_address_spaces[MAX_TASKS];
 static size_t retired_address_space_count;
 static spinlock_t retired_mm_lock;
 static spinlock_t task_alloc_lock;
+static spinlock_t resource_alloc_lock;
 
 /**
  * 将一块 FXSAVE 区域初始化为 CPU 复位后的默认状态（FCW=0x037F,
@@ -213,16 +287,23 @@ static spinlock_t task_alloc_lock;
  * （可能是任意其他任务）此刻的真实 FPU 寄存器状态。
  */
 static void task_fpu_init(void *area) {
-    memset(area, 0, 512);
+    memset(area, 0, TASK_FPU_AREA_SIZE);
     *(uint16_t *)((uint8_t *)area + 0)  = 0x037F; /* FCW */
     *(uint32_t *)((uint8_t *)area + 24) = 0x1F80; /* MXCSR */
 }
 
 static void task_fpu_capture(void *area) {
     /* clone()/fork() inherit the calling thread's live floating-point
-     * environment.  The task's cached FXSAVE image may predate its current
+     * environment.  The task's cached FXSAVE/XSAVE image may predate its current
      * timeslice, so snapshot hardware here instead of copying stale state. */
-    __asm__ volatile("fxsave (%0)" :: "r"(area) : "memory");
+    memset(area, 0, TASK_FPU_AREA_SIZE);
+    if (g_cpu_xsave_mask) {
+        uint32_t lo = g_cpu_xsave_mask;
+        uint32_t hi = 0;
+        __asm__ volatile("xsave64 (%0)" :: "r"(area), "a"(lo), "d"(hi) : "memory");
+    } else {
+        __asm__ volatile("fxsave (%0)" :: "r"(area) : "memory");
+    }
 }
 
 static uint64_t task_irq_save(void) {
@@ -279,19 +360,59 @@ static int task_user_mapped_range(const void *pointer, size_t length) {
 }
 
 static fd_table_t *task_fd_table_alloc(void) {
+    fd_table_t *tbl = NULL;
+    uint64_t irq = task_irq_save();
+    spinlock_acquire(&resource_alloc_lock);
     for (int i = 0; i < MAX_TASKS; i++) {
         if (task_fd_tables[i].refs) continue;
-        memset(&task_fd_tables[i], 0, sizeof(task_fd_tables[i]));
         task_fd_tables[i].refs = 1;
-        return &task_fd_tables[i];
+        tbl = &task_fd_tables[i];
+        break;
     }
-    return NULL;
+    spinlock_release(&resource_alloc_lock);
+    task_irq_restore(irq);
+    if (!tbl) return NULL;
+
+    memset(tbl->entries, 0, sizeof(tbl->entries));
+    /* Linux processes always start with real stdin/stdout/stderr
+     * descriptors.  HBOS used to leave 0/1/2 empty and emulate console
+     * I/O only in read()/write(); that breaks shell redirections and
+     * fcntl/dup2 in KWin's session child (all three descriptors became
+     * EBADF).  Install the devfs console node in every fresh table; fork
+     * and exec paths still replace/inherit the table as usual. */
+    vfs_node_t *console = vfs_lookup("/dev/console");
+    if (console) {
+        for (int fd = 0; fd <= 2; fd++) {
+            fd_entry_t *entry = &tbl->entries[fd];
+            entry->used = true;
+            entry->node = console;
+            entry->flags = O_RDWR;
+            entry->type = FD_FILE;
+            entry->origin = FD_ORIGIN_COMPAT;
+            entry->path[0] = '/';
+            entry->path[1] = 'd';
+            entry->path[2] = 'e';
+            entry->path[3] = 'v';
+            entry->path[4] = '/';
+            entry->path[5] = 'c';
+            entry->path[6] = 'o';
+            entry->path[7] = 'n';
+            entry->path[8] = 's';
+            entry->path[9] = 'o';
+            entry->path[10] = 'l';
+            entry->path[11] = 'e';
+            entry->path[12] = '\0';
+        }
+    }
+    return tbl;
 }
 
 static task_mm_t *task_mm_alloc(uint64_t pml4_phys,
                                 uint64_t heap_start,
                                 uint64_t heap_limit,
                                 bool owns_pml4) {
+    uint64_t irq = task_irq_save();
+    spinlock_acquire(&resource_alloc_lock);
     for (int i = 0; i < MAX_TASKS; i++) {
         if (task_memory_spaces[i].refs) continue;
         memset(&task_memory_spaces[i], 0, sizeof(task_memory_spaces[i]));
@@ -301,9 +422,44 @@ static task_mm_t *task_mm_alloc(uint64_t pml4_phys,
         task_memory_spaces[i].user_heap_start = heap_start;
         task_memory_spaces[i].user_brk = heap_start;
         task_memory_spaces[i].user_heap_limit = heap_limit;
+        spinlock_release(&resource_alloc_lock);
+        task_irq_restore(irq);
         return &task_memory_spaces[i];
     }
+    spinlock_release(&resource_alloc_lock);
+    task_irq_restore(irq);
     return NULL;
+}
+
+task_mm_t *task_mm_lock_current(void) {
+    task_t *self = current_task;
+    task_mm_t *mm = self ? self->mm : NULL;
+    if (!mm) return NULL;
+    uint32_t owner = self->id + 1;
+    for (;;) {
+        uint64_t irq = task_irq_save();
+        uint32_t expected = 0;
+        if (__atomic_load_n(&mm->mutation_owner, __ATOMIC_ACQUIRE) == owner ||
+            __atomic_compare_exchange_n(&mm->mutation_owner, &expected, owner,
+                                         0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            mm->mutation_depth++;
+            task_irq_restore(irq);
+            return mm;
+        }
+        task_irq_restore(irq);
+        extern void smp_tlb_poll(void);
+        smp_tlb_poll();
+        task_yield();
+    }
+}
+
+void task_mm_unlock(task_mm_t **held) {
+    task_mm_t *mm = *held;
+    if (!mm) return;
+    uint64_t irq = task_irq_save();
+    if (--mm->mutation_depth == 0)
+        __atomic_store_n(&mm->mutation_owner, 0, __ATOMIC_RELEASE);
+    task_irq_restore(irq);
 }
 
 static int pml4_in_use_by_any_cpu(uint64_t pml4) {
@@ -319,7 +475,10 @@ static int pml4_in_use_by_any_cpu(uint64_t pml4) {
 }
 
 static void task_reap_address_spaces(void) {
-    if (retired_address_space_count == 0) return;
+    if (__atomic_load_n(&retired_address_space_count, __ATOMIC_RELAXED) == 0)
+        return;
+    uint64_t to_free[MAX_TASKS];
+    size_t free_count = 0;
     uint64_t irq = task_irq_save();
     spinlock_acquire(&retired_mm_lock);
     size_t write = 0;
@@ -329,15 +488,20 @@ static void task_reap_address_spaces(void) {
             retired_address_spaces[write++] = pml4;
             continue;
         }
-        /* 释放页表前先让其他核刷 TLB：否则它们可能仍用着这些映射，
-         * 命中已释放的物理页（-smp 2 下进程退出随机卡死的根因之一）。 */
-        extern void smp_tlb_shootdown(void);
-        smp_tlb_shootdown();
-        vmm_destroy_address_space(pml4);
+        to_free[free_count++] = pml4;
     }
     retired_address_space_count = write;
     spinlock_release(&retired_mm_lock);
     task_irq_restore(irq);
+
+    if (free_count == 0) return;
+    /* Release retired_mm_lock BEFORE smp_tlb_shootdown() so other CPUs never
+     * deadlock spinning on retired_mm_lock with IRQs off while we wait for
+     * their TLB shootdown IPI ack. */
+    extern void smp_tlb_shootdown(void);
+    smp_tlb_shootdown();
+    for (size_t i = 0; i < free_count; i++)
+        vmm_destroy_address_space(to_free[i]);
 }
 
 static void task_retire_address_space(uint64_t pml4) {
@@ -354,7 +518,14 @@ static void task_release_mm(task_t *task) {
     if (!task || !task->mm || !task->mm->refs) return;
     task_mm_t *mm = task->mm;
     task->mm = NULL;
-    if (__atomic_sub_fetch(&mm->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+    uint32_t refs = __atomic_load_n(&mm->refs, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t after = refs == 1 ? UINT32_MAX : refs - 1;
+        if (__atomic_compare_exchange_n(&mm->refs, &refs, after, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+    if (refs == 1) {
         uint64_t pml4 = mm->pml4_phys;
         bool owns_pml4 = mm->owns_pml4;
         ldso_release_address_space(mm);
@@ -366,7 +537,11 @@ static void task_release_mm(task_t *task) {
             kfree(area);
             area = next;
         }
+        uint64_t irq = task_irq_save();
+        spinlock_acquire(&resource_alloc_lock);
         memset(mm, 0, sizeof(*mm));
+        spinlock_release(&resource_alloc_lock);
+        task_irq_restore(irq);
         if (owns_pml4) {
             /* 页表即将退役/释放：先让别的核刷掉 TLB 里指向它的条目，
              * 否则它们可能继续用已释放的映射（-smp 2 下退出路径卡死）。 */
@@ -399,8 +574,14 @@ static int task_copy_vm_areas(task_mm_t *destination,
 
 static void task_release_fd_table(task_t *task) {
     if (!task || !task->fd_table || !task->fd_table->refs) return;
-    if (task->fd_table->refs > 1) {
-        task->fd_table->refs--;
+    uint32_t refs = __atomic_load_n(&task->fd_table->refs, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t after = refs == 1 ? UINT32_MAX : refs - 1;
+        if (__atomic_compare_exchange_n(&task->fd_table->refs, &refs, after, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+    if (refs != 1) {
         task->fd_table = NULL;
         return;
     }
@@ -440,6 +621,8 @@ static task_t *pick_from_cpu(int cpu, int stealing) {
          * 更不能被别的核偷走——否则两个核同时跑同一个任务，共用同一份
          * rsp，栈立刻串线（实测就是这样炸的）。 */
         if (t == cpu_current[cpu]) continue;
+        if (cpu_idle[cpu] && t == cpu_idle[cpu]) continue;
+        if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) continue;
         /* 只在"那个核确实在线"时才排除它正在运行的任务。
          * 启动早期离线核的 cpu_current[] 里还留着初始化阶段的指针，
          * 无条件排除会把所有任务都跳过 —— 实测直接卡在开机阶段。 */
@@ -472,6 +655,11 @@ static task_t *pick_from_cpu(int cpu, int stealing) {
             }
             t->dep_id = 0;   /* 前置已结束，解除依赖 */
         }
+        uint32_t available = 0;
+        if (!__atomic_compare_exchange_n(&t->on_cpu, &available, 1, 0,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            continue;
+        t->cpu = (uint8_t)my_cpu();
         return t;
     }
     return NULL;
@@ -499,6 +687,7 @@ static task_t *sched_next(void) {
     }
 
     int me = my_cpu();
+    sched_drain_remote_wakes(me);
     task_t *t = pick_from_cpu(me, 0);
     {
         static int pick_dbg;
@@ -634,13 +823,15 @@ const task_t *task_current_on_cpu(int cpu) {
 static int pick_cpu_for(const task_t *t) {
     int ncpu = smp_cpu_count();
     if (!t->affinity_any || ncpu <= 1) return my_cpu();
-    /* 从"调用者下一颗核"开始轮，平票就不会全落回 0 号核——否则两个
-     * 并行任务都堆在 BSP 队列里，看起来"铺开了"其实没铺。 */
+    static uint32_t pick_rr = 0;
+    int start = (int)(__atomic_fetch_add(&pick_rr, 1, __ATOMIC_RELAXED) % (uint32_t)ncpu);
     int best = my_cpu(), best_load = 0x7FFFFFFF;
-    for (int k = 1; k <= ncpu; k++) {
-        int c = (my_cpu() + k) % ncpu;
+    for (int k = 0; k < ncpu; k++) {
+        int c = (start + k) % ncpu;
         if (c >= MAX_CPUS) continue;
-        int load = (int)schedq_count(&cpu_ready[c]);
+        int busy = (cpu_current[c] && cpu_current[c] != cpu_idle[c] &&
+                    cpu_current[c]->state == TASK_RUNNING) ? 1 : 0;
+        int load = (int)schedq_count(&cpu_ready[c]) + busy;
         if (load < best_load) { best_load = load; best = c; }
     }
     return best;
@@ -664,11 +855,13 @@ void task_init(void) {
     main_task->id = next_id++;
     strncpy(main_task->name, "main", TASK_NAME_MAX);
     main_task->name[TASK_NAME_MAX - 1] = '\0';
+    main_task->on_cpu = 1;
     main_task->state = TASK_RUNNING;
     main_task->rsp = 0;  // 首次 task_yield 时保存
     main_task->entry = NULL;
     main_task->arg = NULL;
     main_task->exit_status = 0;
+    main_task->kernel_errno = 0;
     main_task->parent_id = 0;
     main_task->pgid = main_task->sid = main_task->id;
     main_task->child_id = 0;
@@ -711,6 +904,7 @@ void task_init(void) {
 
     current_task = main_task;
     task_count = 1;
+    main_task->on_cpu = 1;
     main_task->state = TASK_RUNNING;
     main_task->prio = 0;
     main_task->dep_id = 0;
@@ -761,22 +955,6 @@ static void task_idle_entry(void *arg) {
          * 在这里强制归零是安全的，并且能把系统从"永久卡死"里救回来。 */
         extern void task_preempt_reset_current(void);
         task_preempt_reset_current();
-        {
-            /* 诊断：AP 每次醒来时把"本核队列长度 / current / 抢占深度"打一次，
-             * 用来判断它到底是没被调度进来、还是被某个条件挡住。 */
-            static int idl_dbg[MAX_CPUS];
-            int c = my_cpu();
-            if (c >= 0 && c < MAX_CPUS && idl_dbg[c] < 6) {
-                idl_dbg[c]++;
-                console_puts("[IDLE-WAKE] cpu=");
-                console_putchar((char)('0' + (c % 10)));
-                console_puts(" q=");
-                console_putchar((char)('0' + (schedq_count(&cpu_ready[c]) % 10)));
-                console_puts(" cur=");
-                console_putchar(cpu_current[c] ? (char)('0' + (cpu_current[c]->id % 10)) : 'x');
-                console_puts("\n");
-            }
-        }
         task_schedule();
         /* 绝不能持着调度锁去 hlt：另一个核会在这把锁上永久自旋。
          * 若 task_schedule 的某条路径把锁留在了手里（跨上下文切换时
@@ -794,12 +972,22 @@ static void task_idle_entry(void *arg) {
 int task_create_idle(int cpu) {
     if (cpu <= 0 || cpu >= MAX_CPUS) return -1;
     static const char *names[MAX_CPUS] = {
-        "idle0", "idle1", "idle2", "idle3", "idle4", "idle5", "idle6", "idle7"
+        "idle0", "idle1", "idle2", "idle3", "idle4", "idle5", "idle6", "idle7",
+        "idle8", "idle9", "idle10", "idle11", "idle12", "idle13", "idle14", "idle15"
     };
+    /* task_create() initially publishes on the creator's queue. Keep the BSP
+     * from scheduling that transient placement before it is moved to the AP. */
+    smp_sched_lock();
     int id = task_create(names[cpu], task_idle_entry, NULL);
-    if (id < 0) return -1;
+    if (id < 0) {
+        smp_sched_unlock();
+        return -1;
+    }
     task_t *t = task_lookup((uint32_t)id);
-    if (!t) return -1;
+    if (!t) {
+        smp_sched_unlock();
+        return -1;
+    }
     /* task_create 把它按"创建者所在核"塞进了 cpu_ready[0]，这里要搬到
      * 目标核的队列：只改 t->cpu 而不搬节点，会让同一个任务同时出现在
      * BSP 的队列里，两个核跑同一份 rsp —— 栈直接串线。 */
@@ -809,7 +997,8 @@ int task_create_idle(int cpu) {
     t->last_cpu = (uint8_t)cpu;
     t->affinity_any = 0;
     t->no_steal = 1;     /* 空闲任务只在自家核上跑 */
-    sched_mark_ready(t);
+    t->state = TASK_READY;
+    smp_sched_unlock();
     return id;
 }
 
@@ -820,6 +1009,7 @@ void task_ap_enter(int cpu) {
     task_t *idle = cpu_idle[cpu];
 
     cpu_current[cpu] = idle;
+    idle->on_cpu = 1;
     idle->state = TASK_RUNNING;
     if (idle->snode.queued) (void)schedq_remove(&cpu_ready[cpu], &idle->snode);
 
@@ -827,10 +1017,10 @@ void task_ap_enter(int cpu) {
      * 这里必须先自己拿一次调度锁——task_entry_trampoline 的第一条指令
      * 是 smp_sched_unlock，它假定"新任务是在持锁状态下被切进来的"。 */
     static uint64_t ap_dummy_rsp[MAX_CPUS];
-    static uint8_t ap_dummy_fpu[MAX_CPUS][512] __attribute__((aligned(16)));
+    static uint8_t ap_dummy_fpu[MAX_CPUS][TASK_FPU_AREA_SIZE] __attribute__((aligned(64)));
     smp_sched_lock();
     task_switch(&ap_dummy_rsp[cpu], &idle->rsp,
-                ap_dummy_fpu[cpu], idle->fpu_state);
+                ap_dummy_fpu[cpu], idle->fpu_state, NULL);
     for (;;) __asm__ volatile("cli; hlt");
 }
 
@@ -862,7 +1052,10 @@ int task_create(const char *name, void (*entry)(void *), void *arg) {
     int idx = -1;
     int reuse = 0;
     for (int i = 1; i < task_count; i++) {
-        if (task_pool[i].state == TASK_TERMINATED) {
+        if (task_pool[i].state == TASK_TERMINATED &&
+            (!task_pool[i].parent_id || task_pool[i].thread_group_id != task_pool[i].id) &&
+            !__atomic_load_n(&task_pool[i].on_cpu, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&task_pool[i].wake_pending, __ATOMIC_ACQUIRE)) {
             idx = i;
             reuse = 1;
             break;
@@ -878,6 +1071,12 @@ int task_create(const char *name, void (*entry)(void *), void *arg) {
     }
     task_t *tcb = &task_pool[idx];
 
+    tcb->on_cpu = 0;
+    tcb->wake_next = NULL;
+    __atomic_store_n(&tcb->wake_pending, 0, __ATOMIC_RELEASE);
+    tcb->resume_pml4 = 0;
+    tcb->resume_preempt_depth = 0;
+    tcb->pending_exec_path[0] = '\0';
     tcb->id = next_id++;
     tcb->state = TASK_BLOCKED;
     if (!reuse) {
@@ -903,11 +1102,13 @@ int task_create(const char *name, void (*entry)(void *), void *arg) {
     tcb->entry = entry;
     tcb->arg = arg;
     tcb->exit_status = 0;
+    tcb->kernel_errno = 0;
     tcb->parent_id = current_task ? current_task->id : 0;
     tcb->pgid = current_task ? current_task->pgid : tcb->id;
     tcb->sid = current_task ? current_task->sid : tcb->id;
     tcb->stopped = false;
     tcb->child_id = 0;
+    tcb->child_peak_rss_pages = 0;
     tcb->stack_base = (uint64_t)task_stacks[idx];
     tcb->stack_size = TASK_STACK_SIZE;
     tcb->fpu_state = task_fpu_state[idx];
@@ -1010,7 +1211,10 @@ int task_create_ring3_full(const char *name, uint64_t user_entry,
     int idx = -1;
     int reuse = 0;
     for (int i = 1; i < task_count; i++) {
-        if (task_pool[i].state == TASK_TERMINATED) {
+        if (task_pool[i].state == TASK_TERMINATED &&
+            (!task_pool[i].parent_id || task_pool[i].thread_group_id != task_pool[i].id) &&
+            !__atomic_load_n(&task_pool[i].on_cpu, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&task_pool[i].wake_pending, __ATOMIC_ACQUIRE)) {
             idx = i;
             reuse = 1;
             break;
@@ -1027,6 +1231,12 @@ int task_create_ring3_full(const char *name, uint64_t user_entry,
     }
     task_t *tcb = &task_pool[idx];
 
+    tcb->on_cpu = 0;
+    tcb->wake_next = NULL;
+    __atomic_store_n(&tcb->wake_pending, 0, __ATOMIC_RELEASE);
+    tcb->resume_pml4 = 0;
+    tcb->resume_preempt_depth = 0;
+    tcb->pending_exec_path[0] = '\0';
     tcb->id = next_id++;
     tcb->state = TASK_BLOCKED;
     if (!reuse) {
@@ -1049,11 +1259,13 @@ int task_create_ring3_full(const char *name, uint64_t user_entry,
     tcb->entry = NULL;
     tcb->arg = NULL;
     tcb->exit_status = 0;
+    tcb->kernel_errno = 0;
     tcb->parent_id = current_task ? current_task->id : 0;
     tcb->pgid = current_task ? current_task->pgid : tcb->id;
     tcb->sid = current_task ? current_task->sid : tcb->id;
     tcb->stopped = false;
     tcb->child_id = 0;
+    tcb->child_peak_rss_pages = 0;
     tcb->stack_base = (uint64_t)task_stacks[idx];
     tcb->stack_size = TASK_STACK_SIZE;
     tcb->fpu_state = task_fpu_state[idx];
@@ -1135,17 +1347,22 @@ int task_create_ring3_full(const char *name, uint64_t user_entry,
 
     tcb->rsp = (uint64_t)sp;
 
-    {
-        uint64_t sf = smp_sched_lock_cpu(tcb->cpu);
-        sched_mark_ready(tcb);
-        smp_sched_unlock_cpu(tcb->cpu, sf);
-    }
     return tcb->id;
+}
+
+void task_start(int id) {
+    task_t *t = task_lookup((uint32_t)id);
+    if (!t) return;
+    uint64_t flags = smp_sched_lock_cpu(t->cpu);
+    if (t->state == TASK_BLOCKED) sched_mark_ready(t);
+    smp_sched_unlock_cpu(t->cpu, flags);
 }
 
 int task_create_ring3_as(const char *name, uint64_t user_entry,
                          uint64_t user_stack, uint64_t pml4_phys) {
-    return task_create_ring3_full(name, user_entry, user_stack, 0, 0, pml4_phys);
+    int id = task_create_ring3_full(name, user_entry, user_stack, 0, 0, pml4_phys);
+    if (id >= 0) task_start(id);
+    return id;
 }
 
 int task_create_ring3(const char *name, uint64_t user_entry, uint64_t user_stack) {
@@ -1195,6 +1412,8 @@ static int sched_requeue_orphans(void) {
         task_t *t = &task_pool[i];
         if (t->cpu != (uint8_t)me) continue;
         if (t == cpu_current[me]) continue;
+        if (cpu_idle[me] && t == cpu_idle[me]) continue;
+        if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) continue;
         if (t->state != TASK_READY || t->snode.queued) continue;
         (void)schedq_push(&cpu_ready[me], &t->snode, t->prio);
         fixed++;
@@ -1204,6 +1423,16 @@ static int sched_requeue_orphans(void) {
 
 /* 每核抢占关断深度（定义前移到诊断函数之前使用）。 */
 static preempt_state_t g_preempt[MAX_CPUS];
+
+static void task_switch_kernel_context(task_t *prev, task_t *next) {
+    int cpu = my_cpu();
+    prev->resume_pml4 = vmm_get_pml4();
+    prev->resume_preempt_depth = preempt_state_depth(&g_preempt[cpu]);
+    uint64_t pml4 = next->resume_pml4;
+    if (!pml4 && next->mm) pml4 = next->mm->pml4_phys;
+    if (pml4) vmm_set_pml4(pml4);
+    g_preempt[cpu].depth = next->resume_preempt_depth;
+}
 
 extern volatile uint64_t g_ap_timer_ticks;
 void task_dump_smp_diag(void) {
@@ -1233,6 +1462,30 @@ void task_dump_smp_diag(void) {
         console_puts(" q="); sched_print_hex(t->snode.queued);
         console_puts(" p="); sched_print_hex(t->prio);
         console_puts(" par="); sched_print_hex(t->parent_id);
+        console_puts(" nr="); sched_print_hex(t->last_syscall_nr);
+        if (t->last_syscall_nr == 0) {
+            console_puts(" a0="); sched_print_hex(t->last_syscall_a0);
+            if (t->fd_table && t->last_syscall_a0 < POSIX_MAX_FDS) {
+                fd_entry_t *fe = &t->fd_table->entries[t->last_syscall_a0];
+                console_puts(" ft="); sched_print_hex((uint64_t)fe->type);
+                if (fe->type == FD_PIPE && fe->pipe) {
+                    console_puts(" wr="); sched_print_hex((uint64_t)fe->pipe->write_refs);
+                    for (int k = 0; k < task_count; k++) {
+                        task_t *tk = &task_pool[k];
+                        if (tk->state == TASK_TERMINATED || !tk->fd_table) continue;
+                        if (tk->thread_group_id != tk->id) continue;
+                        for (int jf = 0; jf < POSIX_MAX_FDS; jf++) {
+                            fd_entry_t *je = &tk->fd_table->entries[jf];
+                            if (je->used && je->type == FD_PIPE && je->pipe == fe->pipe &&
+                                (je->flags & O_ACCMODE) != O_RDONLY) {
+                                console_puts(" w="); sched_print_hex(tk->id);
+                                console_puts(":"); sched_print_hex((uint64_t)jf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         console_puts(" "); console_puts(t->name);
         console_puts("\n");
     }
@@ -1264,6 +1517,7 @@ static task_t *sched_pick_valid(void) {
         }
         console_putchar('\n');
         next->state = TASK_TERMINATED;
+        __atomic_store_n(&next->on_cpu, 0, __ATOMIC_RELEASE);
     }
 }
 
@@ -1337,6 +1591,8 @@ void task_debug_report_resume(uint64_t target_rip, uint64_t target_rsp) {
 }
 
 void task_yield(void) {
+    extern void smp_tlb_poll(void);
+    smp_tlb_poll();
     uint64_t irq_flags = task_irq_save();
     smp_sched_lock();
     task_t *prev = current_task;
@@ -1355,26 +1611,211 @@ void task_yield(void) {
 
     if (prev->state == TASK_RUNNING)
         sched_mark_ready(prev);
-    /* 不变量：被换下去的任务必须躺在就绪队列里。schedq_pick 会把"本核
-     * 正在跑的那个"从队头弹掉，如果这一轮恰好弹到它、又选了别的任务，
-     * 它就会既不在队列里也不在跑——再也回不来。这里补一次入队。 */
-    if (prev != next && prev->state != TASK_TERMINATED && !prev->snode.queued)
+    if (prev != next && prev != cpu_idle[my_cpu()] &&
+        prev->state != TASK_TERMINATED &&
+        prev->state != TASK_BLOCKED && !prev->snode.queued)
         (void)schedq_push(&cpu_ready[prev->cpu], &prev->snode, prev->prio);
     sched_mark_running(next);
     smp_trace_switch(__func__, next);
     current_task = next;
 
-    if (next->mm && next->mm->pml4_phys)
-        vmm_set_pml4(next->mm->pml4_phys);
-    task_reap_address_spaces();
+    task_switch_kernel_context(prev, next);
     tss_set_stack_cpu(my_cpu(), next->stack_base + next->stack_size);
     task_switch_tls(prev, next);
 
     task_sig_deliver(next);
 
-    task_switch(&prev->rsp, &next->rsp, prev->fpu_state, next->fpu_state);
+    task_switch(&prev->rsp, &next->rsp, prev->fpu_state, next->fpu_state, &prev->on_cpu);
     smp_sched_unlock();
     task_irq_restore(irq_flags);
+    task_reap_address_spaces();
+}
+
+void task_yield_if_runnable(void) {
+    uint64_t irq_flags = task_irq_save();
+    smp_sched_lock();
+    task_t *prev = current_task;
+    task_t *next = sched_pick_valid();
+    if (!next || next == prev) {
+        smp_sched_unlock();
+        task_irq_restore(irq_flags);
+        return;
+    }
+    if (prev->state == TASK_RUNNING)
+        sched_mark_ready(prev);
+    if (prev != next && prev != cpu_idle[my_cpu()] &&
+        prev->state != TASK_TERMINATED &&
+        prev->state != TASK_BLOCKED && !prev->snode.queued)
+        (void)schedq_push(&cpu_ready[prev->cpu], &prev->snode, prev->prio);
+    sched_mark_running(next);
+    smp_trace_switch(__func__, next);
+    current_task = next;
+    task_switch_kernel_context(prev, next);
+    tss_set_stack_cpu(my_cpu(), next->stack_base + next->stack_size);
+    task_switch_tls(prev, next);
+    task_sig_deliver(next);
+    task_switch(&prev->rsp, &next->rsp, prev->fpu_state, next->fpu_state, &prev->on_cpu);
+    smp_sched_unlock();
+    task_irq_restore(irq_flags);
+    task_reap_address_spaces();
+}
+
+static volatile uint32_t g_sleeping_count;
+
+/* Called on `cpu` with `cpu`'s scheduler lock already held.
+ * CPU 0 receives PIT IRQ0 at 100Hz guaranteed, so CPU 0 wakes expired
+ * sleepers on all CPUs (using lock-free remote wake for non-local CPUs);
+ * APs only wake their own local sleepers. */
+static void task_wake_sleepers_local(int cpu) {
+    if (__atomic_load_n(&g_sleeping_count, __ATOMIC_RELAXED) == 0) return;
+    uint64_t now = pit_get_ticks();
+    for (int i = 0; i < MAX_TASKS; i++) {
+        task_t *t = &task_pool[i];
+        if ((!t->id && i != 0) || t->state != TASK_BLOCKED) continue;
+        int tcpu = (int)(t->cpu < MAX_CPUS ? t->cpu : 0);
+        if (cpu != 0 && tcpu != cpu) continue;
+        if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) continue;
+        uint64_t until = __atomic_load_n(&t->sleep_until_tick, __ATOMIC_ACQUIRE);
+        if (until != 0 && (int64_t)(now - until) >= 0) {
+            if (__atomic_compare_exchange_n(&t->sleep_until_tick, &until, 0,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_fetch_sub(&g_sleeping_count, 1, __ATOMIC_RELAXED);
+                if (tcpu == cpu) {
+                    sched_mark_ready(t);
+                } else {
+                    t->state = TASK_READY;
+                    (void)schedq_push_ready(t);
+                }
+            }
+        }
+    }
+}
+
+void task_wake_by_id(uint32_t tid) {
+    if (!tid || __atomic_load_n(&g_sleeping_count, __ATOMIC_RELAXED) == 0) return;
+    for (int i = 0; i < MAX_TASKS; i++) {
+        task_t *t = &task_pool[i];
+        if (t->id != tid) continue;
+        if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) return;
+        uint64_t until = __atomic_load_n(&t->sleep_until_tick, __ATOMIC_ACQUIRE);
+        if (until != 0 && t->state == TASK_BLOCKED) {
+            if (__atomic_compare_exchange_n(&t->sleep_until_tick, &until, 0,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_fetch_sub(&g_sleeping_count, 1, __ATOMIC_RELAXED);
+                t->state = TASK_READY;
+                (void)schedq_push_ready(t);
+            }
+        }
+        return;
+    }
+}
+
+void task_sleep_ticks(uint64_t ticks) {
+    extern void smp_tlb_poll(void);
+    smp_tlb_poll();
+    task_t *cur = current_task;
+    if (!cur || ticks == 0) {
+        task_yield();
+        return;
+    }
+    uint64_t until = pit_get_ticks() + ticks;
+    if (until == 0) until = 1;
+    uint64_t irq_flags = task_irq_save();
+    smp_sched_lock();
+    int me = my_cpu();
+    task_t *next = sched_pick_valid();
+    if ((!next || next == cur) && cpu_idle[me] && cpu_idle[me] != cur &&
+        cpu_idle[me]->state != TASK_TERMINATED) {
+        uint32_t avail = 0;
+        if (__atomic_compare_exchange_n(&cpu_idle[me]->on_cpu, &avail, 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            cpu_idle[me]->state = TASK_READY;
+            next = cpu_idle[me];
+        }
+    }
+    if (!next || next == cur) {
+        smp_sched_unlock();
+        task_irq_restore(irq_flags);
+        __asm__ volatile("sti; hlt");
+        return;
+    }
+    cur->state = TASK_BLOCKED;
+    sched_mark_running(next);
+    smp_trace_switch(__func__, next);
+    current_task = next;
+    /* Publish sleep_until_tick AFTER current_task = next so no remote waker
+     * can see cur == cpu_current[cpu] and drop the wakeup. */
+    __atomic_fetch_add(&g_sleeping_count, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&cur->sleep_until_tick, until, __ATOMIC_RELEASE);
+
+    task_switch_kernel_context(cur, next);
+    tss_set_stack_cpu(me, next->stack_base + next->stack_size);
+    task_switch_tls(cur, next);
+
+    task_sig_deliver(next);
+
+    task_switch(&cur->rsp, &next->rsp, cur->fpu_state, next->fpu_state, &cur->on_cpu);
+    smp_sched_unlock();
+    task_irq_restore(irq_flags);
+    task_reap_address_spaces();
+}
+
+static void task_migrate_to_cpu(task_t *cur, uint8_t target_cpu) {
+    uint64_t until = pit_get_ticks() + 1;
+    if (until == 0) until = 1;
+    uint64_t irq_flags = task_irq_save();
+    smp_sched_lock();
+    int me = my_cpu();
+    cur->cpu = target_cpu;
+    cur->last_cpu = target_cpu;
+    task_t *next = sched_pick_valid();
+    if ((!next || next == cur) && me == 0) {
+        for (int i = 0; i < task_count; i++) {
+            task_t *w = &task_pool[i];
+            if (w == cur || w->state != TASK_BLOCKED || w->cpu != 0) continue;
+            if (__atomic_load_n(&w->sleep_until_tick, __ATOMIC_ACQUIRE) == 0) continue;
+            uint64_t prev_until = __atomic_exchange_n(&w->sleep_until_tick, 0, __ATOMIC_ACQ_REL);
+            if (prev_until != 0) {
+                __atomic_fetch_sub(&g_sleeping_count, 1, __ATOMIC_RELAXED);
+                sched_mark_ready(w);
+                next = sched_pick_valid();
+                if (next && next != cur) break;
+            }
+        }
+    }
+    if ((!next || next == cur) && cpu_idle[me] && cpu_idle[me] != cur &&
+        cpu_idle[me]->state != TASK_TERMINATED) {
+        uint32_t avail = 0;
+        if (__atomic_compare_exchange_n(&cpu_idle[me]->on_cpu, &avail, 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            cpu_idle[me]->state = TASK_READY;
+            next = cpu_idle[me];
+        }
+    }
+    if (!next || next == cur) {
+        cur->cpu = (uint8_t)me;
+        cur->last_cpu = (uint8_t)me;
+        smp_sched_unlock();
+        task_irq_restore(irq_flags);
+        return;
+    }
+    cur->state = TASK_BLOCKED;
+    sched_mark_running(next);
+    smp_trace_switch(__func__, next);
+    current_task = next;
+    __atomic_fetch_add(&g_sleeping_count, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&cur->sleep_until_tick, until, __ATOMIC_RELEASE);
+
+    task_switch_kernel_context(cur, next);
+    tss_set_stack_cpu(me, next->stack_base + next->stack_size);
+    task_switch_tls(cur, next);
+
+    task_sig_deliver(next);
+
+    task_switch(&cur->rsp, &next->rsp, cur->fpu_state, next->fpu_state, &cur->on_cpu);
+    smp_sched_unlock();
+    task_irq_restore(irq_flags);
+    task_reap_address_spaces();
 }
 
 typedef struct hbos_robust_list {
@@ -1472,6 +1913,30 @@ static void task_robust_cleanup(task_t *task) {
     task->robust_list_length = 0;
 }
 
+static void task_clear_child_tid(task_t *task) {
+    if (!task) return;
+    uint32_t *tid = __atomic_exchange_n(&task->clear_child_tid, NULL,
+                                         __ATOMIC_ACQ_REL);
+    if (!tid || !current_task || !current_task->mm ||
+        task->mm != current_task->mm)
+        return;
+
+    /* A remote kill can target a task in a different CR3. Its user pointer
+     * is not valid in the caller's address space; only clear it when both
+     * tasks share the same mm (the CLONE_VM/thread case). */
+    task_mm_t *locked_mm = task_mm_lock_current();
+    if (!locked_mm) return;
+    uint64_t address = (uint64_t)(uintptr_t)tid;
+    if (task_user_mapped_range(tid, sizeof(*tid)) &&
+        vmm_make_page_private(address) >= 0 &&
+        (vmm_get_page_flags(address) & (VMM_P | VMM_U | VMM_W)) ==
+            (VMM_P | VMM_U | VMM_W)) {
+        __atomic_store_n(tid, 0, __ATOMIC_RELEASE);
+        (void)linux_compat_futex(tid, 1, UINT32_MAX, NULL);
+    }
+    task_mm_unlock(&locked_mm);
+}
+
 /**
  * 终止当前任务
  * 标记为 TERMINATED，然后切换到下一个 READY 任务。
@@ -1480,35 +1945,56 @@ static void task_robust_cleanup(task_t *task) {
 void task_exit(void) {
     if (!current_task) return;
     task_robust_cleanup(current_task);
-    if (current_task->clear_child_tid) {
-        uint32_t *tid = current_task->clear_child_tid;
-        current_task->clear_child_tid = NULL;
-        __atomic_store_n(tid, 0, __ATOMIC_RELEASE);
-        (void)linux_compat_futex(tid, 1, UINT32_MAX, NULL);
-    }
+    task_clear_child_tid(current_task);
     ldso_release_thread_tls(current_task);
     task_release_fd_table(current_task);
+    if (current_task->thread_group_id == current_task->id) {
+        uint64_t self_peak = current_task->mm ? current_task->mm->peak_rss_pages : 0;
+        if (current_task->child_peak_rss_pages > self_peak)
+            self_peak = current_task->child_peak_rss_pages;
+        if (self_peak > 0) {
+            task_t *parent = current_task->parent_id
+                ? task_lookup(current_task->parent_id)
+                : &task_pool[0];
+            if (parent && parent != current_task && parent->state != TASK_TERMINATED) {
+                uint64_t prev = __atomic_load_n(&parent->child_peak_rss_pages, __ATOMIC_RELAXED);
+                while (self_peak > prev &&
+                       !__atomic_compare_exchange_n(&parent->child_peak_rss_pages, &prev,
+                                                    self_peak, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                }
+            }
+        }
+    }
     task_release_mm(current_task);
+    if (current_task->parent_id && current_task->thread_group_id == current_task->id) {
+        (void)task_kill(current_task->parent_id, 17 /* SIGCHLD */);
+    }
     task_irq_save();
     smp_sched_lock();
     sched_mark_dead(current_task);
-    /* 唤醒所有在等我退出的任务（典型是父进程阻塞在 wait4）。
-     * 缺这一步：父进程永远停在 TASK_BLOCKED，而退出任务在下面的循环里
-     * 找不到可运行任务 → 两个核都空转/休眠，系统静止。 */
     {
         uint32_t my_id = current_task->id;
+        uint32_t my_parent = current_task->parent_id;
         int me = my_cpu();
         for (int i = 0; i < task_count; i++) {
             task_t *w = &task_pool[i];
             if (w == current_task || w->state != TASK_BLOCKED) continue;
-            if (w->parent_id != my_id) continue;
+            int is_parent = (w->id == my_parent) || (my_parent == 0 && i == 0);
+            if (!is_parent && w->parent_id != my_id) continue;
+            uint64_t until = __atomic_load_n(&w->sleep_until_tick, __ATOMIC_ACQUIRE);
+            if (until != 0) {
+                if (__atomic_compare_exchange_n(&w->sleep_until_tick, &until, 0, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    __atomic_fetch_sub(&g_sleeping_count, 1, __ATOMIC_RELAXED);
+                }
+            }
             uint8_t wcpu = w->cpu < MAX_CPUS ? w->cpu : 0;
             if (wcpu == me) {
                 sched_mark_ready(w);
             } else {
                 smp_sched_unlock();
                 uint64_t wf = smp_sched_lock_cpu(wcpu);
-                if (w->state == TASK_BLOCKED && w->parent_id == my_id)
+                if (w->state == TASK_BLOCKED)
                     sched_mark_ready(w);
                 smp_sched_unlock_cpu(wcpu, wf);
                 smp_sched_lock();
@@ -1584,12 +2070,11 @@ void task_exit(void) {
     smp_trace_switch(__func__, next);
         task_t *prev = current_task;
         current_task = next;
-        if (next->mm && next->mm->pml4_phys)
-            vmm_set_pml4(next->mm->pml4_phys);
+        task_switch_kernel_context(prev, next);
         task_reap_address_spaces();
         tss_set_stack_cpu(my_cpu(), next->stack_base + next->stack_size);
         task_switch_tls(prev, next);
-        task_switch(&prev->rsp, &next->rsp, prev->fpu_state, next->fpu_state);
+        task_switch(&prev->rsp, &next->rsp, prev->fpu_state, next->fpu_state, &prev->on_cpu);
     }
     smp_sched_unlock();
 }
@@ -1610,6 +2095,58 @@ task_t *task_lookup(uint32_t id) {
         if (task_pool[i].id == id) return &task_pool[i];
     }
     return NULL;
+}
+
+uint64_t task_get_affinity(int pid) {
+    int ncpu = smp_cpu_count();
+    if (ncpu <= 0) ncpu = 1;
+    uint64_t online = (ncpu >= 64) ? ~0ULL : ((1ULL << ncpu) - 1ULL);
+    const task_t *t = (pid == 0) ? current_task : task_get_by_id((uint32_t)pid);
+    if (!t) return 0;
+    if (t->affinity_any) return online;
+    int cpu = (int)t->cpu;
+    if (cpu < 0 || cpu >= ncpu) cpu = 0;
+    return 1ULL << cpu;
+}
+
+int task_set_affinity(int pid, uint64_t mask) {
+    int ncpu = smp_cpu_count();
+    if (ncpu <= 0) ncpu = 1;
+    uint64_t online = (ncpu >= 64) ? ~0ULL : ((1ULL << ncpu) - 1ULL);
+    mask &= online;
+    if (!mask) return -EINVAL;
+
+    task_t *t = (pid == 0) ? current_task : task_lookup((uint32_t)pid);
+    if (!t || t->state == TASK_TERMINATED) return -ESRCH;
+
+    int count = (mask & (mask - 1ULL)) ? 2 : 1;
+    uint8_t cur_cpu = t->cpu < (uint8_t)ncpu ? t->cpu : 0;
+    uint8_t target_cpu = (count == 1)
+        ? (uint8_t)__builtin_ctzll(mask)
+        : ((mask & (1ULL << cur_cpu)) ? cur_cpu : (uint8_t)__builtin_ctzll(mask));
+    uint8_t any = (count > 1 && mask == online) ? 1 : 0;
+
+    if (t != current_task) {
+        uint8_t old_cpu = t->cpu < MAX_CPUS ? t->cpu : 0;
+        uint64_t f = smp_sched_lock_cpu(old_cpu);
+        int was_queued = t->snode.queued;
+        if (was_queued) (void)schedq_remove(&cpu_ready[old_cpu], &t->snode);
+        smp_sched_unlock_cpu(old_cpu, f);
+
+        f = smp_sched_lock_cpu(target_cpu);
+        t->affinity_any = any;
+        t->cpu = target_cpu;
+        t->last_cpu = target_cpu;
+        if (was_queued && t->state == TASK_READY) sched_mark_ready(t);
+        smp_sched_unlock_cpu(target_cpu, f);
+        return 0;
+    }
+
+    t->affinity_any = any;
+    if ((uint8_t)my_cpu() != target_cpu) {
+        task_migrate_to_cpu(t, target_cpu);
+    }
+    return 0;
 }
 
 void task_set_exe_path(uint32_t id, const char *path) {
@@ -1635,27 +2172,24 @@ void task_set_host_symtab(uint32_t id, void *symtab, char *strtab, uint64_t coun
 }
 
 int task_wait(uint32_t id, int *status) {
-    task_t *target = NULL;
-    for (int i = 0; i < task_count; i++) {
-        if (task_pool[i].id == id) {
-            target = &task_pool[i];
-            break;
+    for (;;) {
+        task_t *target = NULL;
+        for (int i = 0; i < task_count; i++) {
+            if (task_pool[i].id == id) {
+                target = &task_pool[i];
+                break;
+            }
         }
-    }
-    if (!target || target == current_task) return -1;
+        if (!target || target == current_task) return -1;
 
-    while (target->state != TASK_TERMINATED) {
-        /* 槽位可能已被回收/复用（exit_group 会先清掉属主线程），此时它已不是
-         * 我们要等的任务。以前这里只认 TASK_TERMINATED，一旦槽位被复用就会
-         * 永远 yield —— 表现就是 "tree 打印完、提示符再也不回来"。 */
-        if (target->id != id) {
-            if (status) *status = 0;
+        if (target->state == TASK_TERMINATED) {
+            if (status) *status = target->exit_status;
+            target->parent_id = 0;
             return 0;
         }
-        task_yield();
+        /* exec can transfer this PID to a different task slot. */
+        task_sleep_ticks(1);
     }
-    if (status) *status = target->exit_status;
-    return 0;
 }
 
 int task_wait_child(int32_t pid, int options, int *out_wstatus,
@@ -1681,9 +2215,9 @@ int task_wait_child(int32_t pid, int options, int *out_wstatus,
             }
             found = 1;
             if (t->state == TASK_TERMINATED) {
-                t->parent_id = 0;
                 if (out_pid) *out_pid = t->id;
                 if (out_wstatus) *out_wstatus = ((t->exit_status & 0xff) << 8);
+                t->parent_id = 0;
                 return 0;
             }
             if ((options & 2 /* WUNTRACED */) && t->stopped && !t->stop_reported) {
@@ -1698,7 +2232,7 @@ int task_wait_child(int32_t pid, int options, int *out_wstatus,
             if (out_pid) *out_pid = 0;
             return 0;
         }
-        task_yield();
+        task_sleep_ticks(1);
     }
 }
 
@@ -1781,12 +2315,7 @@ int task_kill(uint32_t id, int sig) {
         }
         if (current_task && target->mm == current_task->mm)
             task_robust_cleanup(target);
-        if (target->clear_child_tid) {
-            uint32_t *tid = target->clear_child_tid;
-            target->clear_child_tid = NULL;
-            __atomic_store_n(tid, 0, __ATOMIC_RELEASE);
-            (void)linux_compat_futex(tid, 1, UINT32_MAX, NULL);
-        }
+        task_clear_child_tid(target);
         if (current_task && target->mm == current_task->mm)
             ldso_release_thread_tls(target);
         task_release_fd_table(target);
@@ -1860,7 +2389,10 @@ static int task_fork_common(const hbos_linux_clone_context_t *linux_context) {
     int idx = -1;
     int reuse = 0;
     for (int i = 1; i < task_count; i++) {
-        if (task_pool[i].state == TASK_TERMINATED) {
+        if (task_pool[i].state == TASK_TERMINATED &&
+            (!task_pool[i].parent_id || task_pool[i].thread_group_id != task_pool[i].id) &&
+            !__atomic_load_n(&task_pool[i].on_cpu, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&task_pool[i].wake_pending, __ATOMIC_ACQUIRE)) {
             idx = i;
             reuse = 1;
             break;
@@ -1894,15 +2426,19 @@ static int task_fork_common(const hbos_linux_clone_context_t *linux_context) {
     child->entry = linux_context ? NULL : current_task->entry;
     child->arg = linux_context ? NULL : current_task->arg;
     child->exit_status = 0;
+    child->kernel_errno = 0;
     child->parent_id = current_task->id;
     child->pgid = current_task->pgid;
     child->sid = current_task->sid;
     child->stopped = false;
     child->child_id = 0;
+    child->child_peak_rss_pages = 0;
     child->stack_base = (uint64_t)task_stacks[idx];
     child->stack_size = TASK_STACK_SIZE;
     child->fpu_state = task_fpu_state[idx];
     task_fpu_capture(child->fpu_state);
+    task_mm_t *parent_mm __attribute__((cleanup(task_mm_unlock))) =
+        task_mm_lock_current();
     uint64_t child_pml4 = current_task->mm &&
                           current_task->mm->pml4_phys ?
         vmm_clone_address_space(current_task->mm->pml4_phys) : 0;
@@ -1919,8 +2455,11 @@ static int task_fork_common(const hbos_linux_clone_context_t *linux_context) {
         sched_mark_dead(child);
         return -1;
     }
-    if (current_task->mm)
+    if (current_task->mm) {
         child->mm->user_brk = current_task->mm->user_brk;
+        child->mm->rss_pages = current_task->mm->rss_pages;
+        child->mm->peak_rss_pages = current_task->mm->rss_pages;
+    }
     if (current_task->mm &&
         task_copy_vm_areas(child->mm, current_task->mm) < 0) {
         task_release_mm(child);
@@ -2154,7 +2693,10 @@ static int task_clone_thread_common(
     int idx = -1;
     int reuse = 0;
     for (int i = 1; i < task_count; i++) {
-        if (task_pool[i].state == TASK_TERMINATED) {
+        if (task_pool[i].state == TASK_TERMINATED &&
+            (!task_pool[i].parent_id || task_pool[i].thread_group_id != task_pool[i].id) &&
+            !__atomic_load_n(&task_pool[i].on_cpu, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&task_pool[i].wake_pending, __ATOMIC_ACQUIRE)) {
             idx = i;
             reuse = 1;
             break;
@@ -2233,7 +2775,7 @@ static int task_clone_thread_common(
     thread->robust_list_length = 0;
 
     thread->fd_table = current_task->fd_table;
-    thread->fd_table->refs++;
+    __atomic_add_fetch(&thread->fd_table->refs, 1, __ATOMIC_ACQ_REL);
     memcpy(thread->sig_handler, current_task->sig_handler,
            sizeof(thread->sig_handler));
     memcpy(thread->sig_action_flags, current_task->sig_action_flags,
@@ -2484,6 +3026,7 @@ void task_schedule(void) {
     if (!current_task || current_task->state == TASK_TERMINATED) return;
     uint64_t irq_flags = task_irq_save();
     smp_sched_lock();
+    task_wake_sleepers_local(my_cpu());
     task_t *cur = current_task;
     if (cur->state == TASK_RUNNING)
         sched_mark_ready(cur);
@@ -2504,21 +3047,22 @@ void task_schedule(void) {
     /* 不变量：被换下去的任务必须躺在就绪队列里。schedq_pick 会把"本核
      * 正在跑的那个"从队头弹掉，如果这一轮恰好弹到它、又选了别的任务，
      * 它就会既不在队列里也不在跑——再也回不来。这里补一次入队。 */
-    if (cur != next && cur->state != TASK_TERMINATED && !cur->snode.queued)
+    if (cur != next && cur != cpu_idle[my_cpu()] &&
+        cur->state != TASK_TERMINATED &&
+        cur->state != TASK_BLOCKED && !cur->snode.queued)
         (void)schedq_push(&cpu_ready[cur->cpu], &cur->snode, cur->prio);
     sched_mark_running(next);
     smp_trace_switch(__func__, next);
     task_t *prev = current_task;
     current_task = next;
-    if (next->mm && next->mm->pml4_phys)
-        vmm_set_pml4(next->mm->pml4_phys);
-    task_reap_address_spaces();
+    task_switch_kernel_context(prev, next);
     tss_set_stack_cpu(my_cpu(), next->stack_base + next->stack_size);
     task_switch_tls(prev, next);
     task_sig_deliver(next);
-    task_switch(&prev->rsp, &next->rsp, prev->fpu_state, next->fpu_state);
+    task_switch(&prev->rsp, &next->rsp, prev->fpu_state, next->fpu_state, &prev->on_cpu);
     smp_sched_unlock();
     task_irq_restore(irq_flags);
+    task_reap_address_spaces();
 }
 
 static volatile uint32_t pit_frequency_hz;
@@ -2542,6 +3086,23 @@ void pit_init(uint32_t freq_hz) {
     __asm__ volatile("outb %0, %1" :: "a"((uint8_t)0x36), "Nd"(0x43));
     __asm__ volatile("outb %0, %1" :: "a"((uint8_t)(divisor & 0xFF)), "Nd"(0x40));
     __asm__ volatile("outb %0, %1" :: "a"((uint8_t)((divisor >> 8) & 0xFF)), "Nd"(0x40));
+}
+
+int task_has_pending_signal(void) {
+    task_t *t = current_task;
+    if (!t) return 0;
+    for (int w = 0; w < _NSIG_WORDS; w++) {
+        if (t->sig_pending.sig[w] & ~t->sig_blocked.sig[w]) return 1;
+    }
+    return 0;
+}
+
+int task_cpu_uses_pml4(int cpu, uint64_t pml4_phys) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return 0;
+    if (!pml4_phys) return 1;
+    task_t *cur = __atomic_load_n(&cpu_current[cpu], __ATOMIC_ACQUIRE);
+    if (!cur || !cur->mm) return 0;
+    return cur->mm->pml4_phys == pml4_phys;
 }
 
 void task_sig_deliver(task_t *task) {
@@ -2644,10 +3205,10 @@ int task_getsid(uint32_t pid) {
  *   - 进程组、会话、父进程、umask 对齐到老任务；
  *   - 信号掩码保留、处理器已由 spawn 路径清零成 SIG_DFL；
  *   - clear_child_tid / robust_list 清空（exec 后由 libc 重新注册）。 */
-void task_exec_inherit(int new_id) {
+int task_exec_inherit(int new_id) {
     task_t *old = current_task;
     task_t *fresh = task_lookup((uint32_t)new_id);
-    if (!old || !fresh || fresh == old) return;
+    if (!old || !fresh || fresh == old) return new_id;
 
     /* 父进程与进程组：新任务继承老任务的"位置"，而不是认老任务当爹。 */
     fresh->parent_id = old->parent_id;
@@ -2675,11 +3236,11 @@ void task_exec_inherit(int new_id) {
             fd_entry_t *entry = &old->fd_table->entries[fd];
             if (!entry->used) continue;
             if (!(entry->flags & O_CLOEXEC)) continue;
-            entry->used = 0;
             linux_compat_release_entry(entry);
+            entry->used = 0;
         }
         task_release_fd_table(fresh);   /* 还掉刚分配的空表 */
-        old->fd_table->refs++;
+        __atomic_add_fetch(&old->fd_table->refs, 1, __ATOMIC_ACQ_REL);
         fresh->fd_table = old->fd_table;
     }
 
@@ -2711,7 +3272,21 @@ void task_exec_inherit(int new_id) {
     fresh->sig_blocked = old->sig_blocked;
     fresh->sig_pending = old->sig_pending;
 
+    /* exec preserves the public PID. The retiring kernel continuation gets
+     * the temporary loader ID, so waitpid cannot reap it as a successful
+     * child before the actual executable has exited. */
+    uint64_t irq = task_irq_save();
+    spinlock_acquire(&task_alloc_lock);
+    uint32_t public_id = old->id;
+    fresh->id = public_id;
+    fresh->thread_group_id = old->thread_group_id;
+    old->id = (uint32_t)new_id;
+    old->thread_group_id = old->id;
+    spinlock_release(&task_alloc_lock);
+    task_irq_restore(irq);
+
     /* /proc/self/exe、符号表、可执行路径：新镜像自己已经设好，不覆盖。 */
+    return (int)public_id;
 }
 
 int task_setpgid(uint32_t pid, uint32_t pgid) {

@@ -680,6 +680,10 @@ int vfs_write(vfs_node_t *node, uint32_t offset, const void *buf, uint32_t count
         if (chunk > VFS_FS_LOCK_CHUNK) chunk = VFS_FS_LOCK_CHUNK;
         vfs_fs_lock();
         int r = node->ops->write(node, offset + done, in + done, chunk);
+        /* mmap and pread must observe the same file contents. SQLite writes
+         * database pages through pwrite while retaining read-only mappings. */
+        if (r > 0 && node->type == VFS_NODE_FILE)
+            linux_compat_shm_update(node, offset + done, in + done, (uint32_t)r);
         vfs_fs_unlock();
         if (r < 0) {
             if (done) break;

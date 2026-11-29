@@ -110,6 +110,7 @@ extern irq_handler
 extern syscall_dispatch_frame
 extern linux_syscall_dispatch_frame
 extern linux_signal_prepare_return
+extern linux_syscall_bad_return_frame
 
 %macro IRQ 2
 global irq_stub_%1
@@ -295,10 +296,10 @@ global linux_syscall_percpu_rsp
 
 section .bss
 align 16
-; Per-CPU syscall scratch (16 bytes per CPU, up to GDT_MAX_CPUS=8):
+; Per-CPU syscall scratch (16 bytes per CPU, up to GDT_MAX_CPUS=16):
 ;   +0: kernel_rsp (updated by tss_set_stack_cpu)
 ;   +8: user_rsp   (temporary scratch while IF=0 during entry)
-linux_syscall_percpu_rsp: resq 16
+linux_syscall_percpu_rsp: resq 32
 
 section .text
 linux_syscall_entry:
@@ -342,6 +343,13 @@ linux_syscall_entry:
     mov [rsp], rax
     mov rdi, rsp
     call linux_signal_prepare_return
+    ; A bad CS/SS makes IRET fault in ring 0 and panic the whole machine.
+    ; Check the selectors while the complete return frame is still available.
+    cmp qword [rsp + 128], 0x1B
+    jne .bad_linux_return
+    cmp qword [rsp + 152], 0x23
+    jne .bad_linux_return
+.linux_return_ok:
     pop rax
     pop rdi
     pop rsi
@@ -358,3 +366,10 @@ linux_syscall_entry:
     pop r14
     pop r15
     iretq
+.bad_linux_return:
+    mov rdi, rsp
+    call linux_syscall_bad_return_frame
+    cli
+.bad_linux_return_halt:
+    hlt
+    jmp .bad_linux_return_halt

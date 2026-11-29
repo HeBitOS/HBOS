@@ -26,11 +26,11 @@
 
 #include <stdint.h>
 
-#define ACPI_MAX_CPUS 8
+#define ACPI_MAX_CPUS 16
 
 typedef struct {
     uint8_t  acpi_id;
-    uint8_t  apic_id;
+    uint32_t apic_id;
     uint32_t flags;
 } acpi_cpu_t;
 

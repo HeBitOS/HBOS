@@ -31,7 +31,7 @@ int *__errno_location(void) {
     }
 
     /*
-     * MAX_TASKS is 16, so a full 64-slot table contains stale exited TIDs.
+     * MAX_TASKS bounds process ids, so a full 64-slot table contains stale exited TIDs.
      * Reclaim the hashed slot; active collision would require more live
      * tasks than the kernel permits.
      */

@@ -57,15 +57,21 @@ const char *elf64_last_error(void) {
  * 只在一次 execve 调用内有效，读完立刻清空，避免影响后续 run/spawn。 */
 static char elf_exec_path[128];
 
+static char *exec_path_slot(void) {
+    task_t *task = task_current();
+    return task ? task->pending_exec_path : elf_exec_path;
+}
+
 void elf_set_exec_path(const char *path) {
-    elf_exec_path[0] = '\0';
+    char *slot = exec_path_slot();
+    slot[0] = '\0';
     if (!path || path[0] != '/') return;
     size_t i = 0;
     while (path[i] && i + 1 < sizeof(elf_exec_path)) {
-        elf_exec_path[i] = path[i];
+        slot[i] = path[i];
         i++;
     }
-    elf_exec_path[i] = '\0';
+    slot[i] = '\0';
 }
 
 static int elf_fail(const char *msg) {
@@ -247,6 +253,7 @@ static int protect_image_segments(const elf_image_source_t *source,
         uint64_t end = (load_bias + ph->p_vaddr + ph->p_memsz +
                         PAGE_SIZE - 1) & PAGE_MASK;
         for (uint64_t page = start; page < end; page += PAGE_SIZE) {
+            if (!vmm_get_phys(page)) continue;
             if (vmm_protect_page(page, VMM_P | VMM_U | VMM_NX) < 0)
                 return elf_fail("segment protection failed");
         }
@@ -258,6 +265,7 @@ static int protect_image_segments(const elf_image_source_t *source,
         uint64_t end = (load_bias + ph->p_vaddr + ph->p_memsz +
                         PAGE_SIZE - 1) & PAGE_MASK;
         for (uint64_t page = start; page < end; page += PAGE_SIZE) {
+            if (!vmm_get_phys(page)) continue;
             uint64_t flags = vmm_get_page_flags(page);
             if (ph->p_flags & PF_W) flags |= VMM_W;
             if (ph->p_flags & PF_X) flags &= ~VMM_NX;
@@ -588,7 +596,7 @@ static void attach_host_symtab(const uint8_t *data, size_t size,
 
 static int elf64_load_source_and_spawn_snapshot(
     const elf_image_source_t *source, char *const argv[],
-    char *const envp[], const char *task_name) {
+    char *const envp[], const char *task_name, int replacing) {
     if (!source || !source->ehdr) return elf_fail("missing ELF source");
     const elf64_ehdr_t *ehdr = source->ehdr;
     elf_error = "ok";
@@ -648,6 +656,14 @@ static int elf64_load_source_and_spawn_snapshot(
         return elf_fail(message); \
     } while (0)
 
+    uint64_t loaded_pages = 0;
+    struct {
+        uint64_t start;
+        uint64_t end;
+        uint64_t file_off;
+        uint32_t prot;
+    } lazy_ro[8];
+    int lazy_ro_count = 0;
     uint16_t phnum     = ehdr->e_phnum;
     for (uint16_t i = 0; i < phnum; i++) {
         const elf64_phdr_t *ph = image_source_phdr(source, i);
@@ -676,11 +692,92 @@ static int elf64_load_source_and_spawn_snapshot(
         uint64_t va_start = segment_vaddr & PAGE_MASK;
         uint64_t va_end   = (mem_end + PAGE_SIZE - 1) & PAGE_MASK;
 
+        if (source->node && !source->memory &&
+            (ph->p_flags & PF_W) == 0 &&
+            ph->p_memsz == ph->p_filesz &&
+            ph->p_memsz >= (1024ULL * 1024ULL) &&
+            ((ph->p_offset & (PAGE_SIZE - 1)) ==
+             (segment_vaddr & (PAGE_SIZE - 1))) &&
+            lazy_ro_count < 8) {
+            int overlaps_rw = 0;
+            for (uint16_t j = 0; j < phnum; j++) {
+                const elf64_phdr_t *other = image_source_phdr(source, j);
+                if (!other || other->p_memsz == 0) continue;
+                if ((other->p_type == PT_LOAD && (other->p_flags & PF_W)) ||
+                    other->p_type == PT_DYNAMIC || other->p_type == PT_INTERP) {
+                    uint64_t os = (load_bias + other->p_vaddr) & PAGE_MASK;
+                    uint64_t oe = (load_bias + other->p_vaddr +
+                                   other->p_memsz + PAGE_SIZE - 1) & PAGE_MASK;
+                    if (os < va_end && oe > va_start) {
+                        overlaps_rw = 1;
+                        break;
+                    }
+                }
+            }
+            if (!overlaps_rw) {
+                uint64_t full_start =
+                    (segment_vaddr + PAGE_SIZE - 1) & PAGE_MASK;
+                uint64_t full_end =
+                    (segment_vaddr + ph->p_filesz) & PAGE_MASK;
+                if (full_end > full_start + 16 * PAGE_SIZE) {
+                    for (uint64_t va = va_start; va < full_start;
+                         va += PAGE_SIZE) {
+                        if (!vmm_get_phys(va)) {
+                            if (!vmm_alloc_page_at(
+                                    va, VMM_P | VMM_W | VMM_U | VMM_NX))
+                                ELF_NEW_IMAGE_FAIL("segment map failed");
+                            loaded_pages++;
+                        }
+                    }
+                    if (full_start > segment_vaddr) {
+                        uint64_t head_len = full_start - segment_vaddr;
+                        if (head_len > ph->p_filesz) head_len = ph->p_filesz;
+                        if (image_source_read(source, ph->p_offset,
+                                              (void *)(uintptr_t)segment_vaddr,
+                                              head_len) < 0)
+                            ELF_NEW_IMAGE_FAIL(elf64_last_error());
+                    }
+                    for (uint64_t va = full_end; va < va_end;
+                         va += PAGE_SIZE) {
+                        if (!vmm_get_phys(va)) {
+                            if (!vmm_alloc_page_at(
+                                    va, VMM_P | VMM_W | VMM_U | VMM_NX))
+                                ELF_NEW_IMAGE_FAIL("segment map failed");
+                            loaded_pages++;
+                        }
+                    }
+                    uint64_t seg_end = segment_vaddr + ph->p_filesz;
+                    if (seg_end > full_end) {
+                        if (image_source_read(
+                                source,
+                                ph->p_offset + (full_end - segment_vaddr),
+                                (void *)(uintptr_t)full_end,
+                                seg_end - full_end) < 0)
+                            ELF_NEW_IMAGE_FAIL(elf64_last_error());
+                        uint64_t tail = va_end - seg_end;
+                        if (tail && tail < PAGE_SIZE)
+                            memset((void *)(uintptr_t)seg_end, 0,
+                                   (size_t)tail);
+                    }
+                    lazy_ro[lazy_ro_count].start = full_start;
+                    lazy_ro[lazy_ro_count].end = full_end;
+                    lazy_ro[lazy_ro_count].file_off =
+                        ph->p_offset + (full_start - segment_vaddr);
+                    lazy_ro[lazy_ro_count].prot =
+                        (ph->p_flags & PF_X) ? 0x05U : 0x01U;
+                    lazy_ro_count++;
+                    continue;
+                }
+            }
+        }
+
         for (uint64_t va = va_start; va < va_end; va += PAGE_SIZE) {
-            if (!vmm_get_phys(va) &&
-                !vmm_alloc_page_at(
-                    va, VMM_P | VMM_W | VMM_U | VMM_NX)) {
-                ELF_NEW_IMAGE_FAIL("segment map failed");
+            if (!vmm_get_phys(va)) {
+                if (!vmm_alloc_page_at(
+                        va, VMM_P | VMM_W | VMM_U | VMM_NX)) {
+                    ELF_NEW_IMAGE_FAIL("segment map failed");
+                }
+                loaded_pages++;
             }
         }
 
@@ -704,6 +801,10 @@ static int elf64_load_source_and_spawn_snapshot(
         }
     }
 
+#ifndef R_X86_64_IRELATIVE
+#define R_X86_64_IRELATIVE 37U
+#endif
+    int self_relocating_static_pie = 0;
     if (ehdr->e_type == ET_DYN && !has_interp) {
         elf64_rela_t *rela = NULL;
         uint64_t rela_size = 0;
@@ -732,14 +833,23 @@ static int elf64_load_source_and_spawn_snapshot(
             }
             uint64_t count = rela_size / rela_entry;
             for (uint64_t i = 0; i < count; i++) {
-                uint32_t type = (uint32_t)ELF64_R_TYPE(rela[i].r_info);
-                if (type == R_X86_64_NONE) continue;
-                if (type != R_X86_64_RELATIVE) {
-                    ELF_NEW_IMAGE_FAIL("unresolved PIE relocation");
+                if ((uint32_t)ELF64_R_TYPE(rela[i].r_info) ==
+                    R_X86_64_IRELATIVE) {
+                    self_relocating_static_pie = 1;
+                    break;
                 }
-                uint64_t location = load_bias + rela[i].r_offset;
-                *(uint64_t *)(uintptr_t)location =
-                    load_bias + (uint64_t)rela[i].r_addend;
+            }
+            if (!self_relocating_static_pie) {
+                for (uint64_t i = 0; i < count; i++) {
+                    uint32_t type = (uint32_t)ELF64_R_TYPE(rela[i].r_info);
+                    if (type == R_X86_64_NONE) continue;
+                    if (type != R_X86_64_RELATIVE) {
+                        ELF_NEW_IMAGE_FAIL("unresolved PIE relocation");
+                    }
+                    uint64_t location = load_bias + rela[i].r_offset;
+                    *(uint64_t *)(uintptr_t)location =
+                        load_bias + (uint64_t)rela[i].r_addend;
+                }
             }
         }
     }
@@ -750,10 +860,12 @@ static int elf64_load_source_and_spawn_snapshot(
     if (protect_image_segments(source, load_bias) < 0)
         ELF_NEW_IMAGE_FAIL(elf64_last_error());
 
-    for (uint64_t va = USER_STACK_BASE; va < USER_STACK_TOP; va += PAGE_SIZE) {
+    for (uint64_t va = USER_STACK_TOP - 65536ULL; va < USER_STACK_TOP;
+         va += PAGE_SIZE) {
         if (!vmm_alloc_page_at(va, VMM_P | VMM_W | VMM_U | VMM_NX)) {
             ELF_NEW_IMAGE_FAIL("stack map failed");
         }
+        loaded_pages++;
     }
 
     int argc = count_strs_limited(argv, ELF_ARG_MAX);
@@ -820,7 +932,7 @@ static int elf64_load_source_and_spawn_snapshot(
      * 动态程序**不能**这么补：实测补成奇数会让 glibc 的 ld.so 一进去就
      * #GP（rip 落在 0x1200022xxx 的 loader 代码里，exit 132）。也就是说
      * 入口必须保持 ABI 的 0 mod 16，那 8 字节的差由 ld.so 自己处理。 */
-    int want_odd_pushes = !has_interp;
+    int want_odd_pushes = (!has_interp && !self_relocating_static_pie);
     if (((35 + argc + envc) & 1) != want_odd_pushes)
         push_user_u64(&stack_addr, 0);
 
@@ -918,6 +1030,36 @@ static int elf64_load_source_and_spawn_snapshot(
     if (new_id < 0) {
         return elf_fail("task create failed");
     }
+    {
+        task_t *nt = task_lookup((uint32_t)new_id);
+        if (nt && nt->mm) {
+            task_mm_rss_add(nt->mm, loaded_pages);
+            vm_area_t *stack_vma = (vm_area_t *)kmalloc(sizeof(vm_area_t));
+            if (stack_vma) {
+                memset(stack_vma, 0, sizeof(*stack_vma));
+                stack_vma->start = USER_STACK_BASE;
+                stack_vma->end = USER_STACK_TOP - 65536ULL;
+                stack_vma->backing_type = VM_BACKING_ANONYMOUS;
+                stack_vma->prot = 0x03U;
+                stack_vma->next = nt->mm->areas;
+                nt->mm->areas = stack_vma;
+            }
+            for (int r = 0; r < lazy_ro_count; r++) {
+                vm_area_t *rv = (vm_area_t *)kmalloc(sizeof(vm_area_t));
+                if (rv) {
+                    memset(rv, 0, sizeof(*rv));
+                    rv->start = lazy_ro[r].start;
+                    rv->end = lazy_ro[r].end;
+                    rv->backing_type = VM_BACKING_VFS_PRIVATE;
+                    rv->backing_node = source->node;
+                    rv->backing_offset = lazy_ro[r].file_off;
+                    rv->prot = lazy_ro[r].prot;
+                    rv->next = nt->mm->areas;
+                    nt->mm->areas = rv;
+                }
+            }
+        }
+    }
 
     if (source->memory)
         attach_host_symtab(source->memory, (size_t)source->size, ehdr,
@@ -929,20 +1071,25 @@ static int elf64_load_source_and_spawn_snapshot(
      * basename 单独用是**错的** —— 它不以 '/' 开头，readlink 会当成"未知"
      * 并退回 "/<任务名>"，Chromium 于是把 dirname 算成 "/"，去 /icudtl.dat
      * 找资源，必然 ENOENT，然后无限重试。 */
-    if (elf_exec_path[0] == '/') {
-        task_set_exe_path((uint32_t)new_id, elf_exec_path);
-        elf_exec_path[0] = '\0';
+    char *exec_path = exec_path_slot();
+    if (exec_path[0] == '/') {
+        task_set_exe_path((uint32_t)new_id, exec_path);
+        exec_path[0] = '\0';
     } else if (source->node && source->node->name[0]) {
         task_set_exe_path((uint32_t)new_id, source->node->name);
     }
 
+    /* Publishing before fd/TLS/signal inheritance lets an AP run an exec
+     * child with an empty descriptor table. Install all state first. */
+    if (replacing) new_id = task_exec_inherit(new_id);
+    task_start(new_id);
     return new_id;
 #undef ELF_NEW_IMAGE_FAIL
 }
 
-int elf64_load_and_spawn(const uint8_t *data, size_t size,
+static int elf64_load_memory(const uint8_t *data, size_t size,
                          char *const argv[], char *const envp[],
-                         const char *task_name) {
+                         const char *task_name, int replacing) {
     /*
      * execve() receives vectors in the old user address space.  The loader
      * switches CR3 while it maps the new image, so reading those pointers
@@ -963,17 +1110,22 @@ int elf64_load_and_spawn(const uint8_t *data, size_t size,
         return -1;
     }
     int result = elf64_load_source_and_spawn_snapshot(
-        &source, snapshot->argv, snapshot->envp, task_name);
+        &source, snapshot->argv, snapshot->envp, task_name, replacing);
     release_image_source(&source);
     kfree(snapshot);
     return result;
 }
 
+int elf64_load_and_spawn(const uint8_t *data, size_t size,
+                         char *const argv[], char *const envp[],
+                         const char *task_name) {
+    return elf64_load_memory(data, size, argv, envp, task_name, 0);
+}
+
 int elf64_load_and_exec(const uint8_t *data, size_t size,
                         char *const argv[], char *const envp[]) {
-    int new_id = elf64_load_and_spawn(data, size, argv, envp, "elf_app");
+    int new_id = elf64_load_memory(data, size, argv, envp, "elf_app", 1);
     if (new_id < 0) return -1;
-    task_exec_inherit(new_id);
     task_exit();
     return 0;
 }
@@ -1010,7 +1162,7 @@ int elf64_load_vfs_and_exec(struct vfs_node *node,
         return -1;
     }
     int new_id = elf64_load_source_and_spawn_snapshot(
-        &source, snapshot->argv, snapshot->envp, "elf_app");
+        &source, snapshot->argv, snapshot->envp, "elf_app", 1);
     release_image_source(&source);
     kfree(snapshot);
     if (new_id < 0) return -1;
@@ -1024,7 +1176,79 @@ int elf64_load_vfs_and_exec(struct vfs_node *node,
      * 父进程立刻报 "Cannot communicate with zygote"。
      *
      * 这里把 exec 该继承的东西交给新任务，再让本任务退出。 */
-    task_exec_inherit(new_id);
+    task_exit();
+    return 0;
+}
+
+static int script_arg_append(elf_arg_snapshot_t *snapshot, int *count,
+                             const char *value) {
+    if (!snapshot || !count || !value || *count >= ELF_ARG_MAX)
+        return -1;
+    size_t length = strlen(value) + 1;
+    if (length > sizeof(snapshot->bytes) - snapshot->used)
+        return -1;
+    snapshot->argv[*count] = snapshot->bytes + snapshot->used;
+    memcpy(snapshot->bytes + snapshot->used, value, length);
+    snapshot->used += length;
+    (*count)++;
+    snapshot->argv[*count] = NULL;
+    return 0;
+}
+
+int elf64_load_vfs_and_exec_script(struct vfs_node *interpreter,
+                                   const char *interpreter_path,
+                                   const char *interpreter_arg,
+                                   const char *script_path,
+                                   char *const argv[], char *const envp[]) {
+    if (!interpreter || !interpreter_path || !script_path)
+        return elf_fail("invalid script interpreter");
+
+    elf_arg_snapshot_t *original =
+        (elf_arg_snapshot_t *)kmalloc(sizeof(*original));
+    elf_arg_snapshot_t *script =
+        (elf_arg_snapshot_t *)kmalloc(sizeof(*script));
+    if (!original || !script) {
+        if (original) kfree(original);
+        if (script) kfree(script);
+        return elf_fail("script argument allocation failed");
+    }
+    if (snapshot_exec_arguments(argv, envp, original) < 0) {
+        kfree(script);
+        kfree(original);
+        return elf_fail("invalid script arguments");
+    }
+
+    memset(script, 0, sizeof(*script));
+    int count = 0;
+    if (script_arg_append(script, &count, interpreter_path) < 0 ||
+        (interpreter_arg && interpreter_arg[0] &&
+         script_arg_append(script, &count, interpreter_arg) < 0) ||
+        script_arg_append(script, &count, script_path) < 0) {
+        kfree(script);
+        kfree(original);
+        return elf_fail("script argument vector too large");
+    }
+    for (int i = 1; original->argv[i]; i++) {
+        if (script_arg_append(script, &count, original->argv[i]) < 0) {
+            kfree(script);
+            kfree(original);
+            return elf_fail("script argument vector too large");
+        }
+    }
+
+    elf_set_exec_path(interpreter_path);
+    elf_image_source_t source;
+    if (prepare_vfs_source(interpreter, &source) < 0) {
+        kfree(script);
+        kfree(original);
+        return -1;
+    }
+    int new_id = elf64_load_source_and_spawn_snapshot(
+        &source, script->argv, original->envp, "elf_app", 1);
+    release_image_source(&source);
+    kfree(script);
+    kfree(original);
+    if (new_id < 0) return -1;
     task_exit();
     return 0;
 }
@@ -1057,7 +1281,7 @@ int elf64_load_vfs_and_spawn(struct vfs_node *node,
     }
     int new_id = elf64_load_source_and_spawn_snapshot(
         &source, snapshot->argv, snapshot->envp,
-        task_name ? task_name : "elf_app");
+        task_name ? task_name : "elf_app", 0);
     release_image_source(&source);
     kfree(snapshot);
     return new_id;

@@ -328,6 +328,13 @@ int kb_ctrl_pressed(void) {
     return ctrl_pressed;
 }
 
+int kb_input_ready(void) {
+    if (inb(0x3F8 + 5) != 0xFF && (inb(0x3F8 + 5) & 1)) return 1;
+    if (kb_raw_tail != kb_raw_head) return 1;
+    if ((inb(0x64) & 0x21) == 0x01) return 1;
+    return 0;
+}
+
 int kb_poll_key(void) {
     if (!kb_initialized) kb_init();
 
@@ -1188,15 +1195,13 @@ void shell_run(void) {
      * 初始化，不是单次探测本身慢）。 */
     kb_init();
 
-    /* 开机横幅：与 neofetch 共用同一套方块字 HBOS 大字与渐变配色。
-     * H 带真正的中横杠（旧 ANSI Shadow figlet 把 H 底部封口，被认成
-     * "UBOS"）；块字符合成字形见 tools/genhzk.py synth_glyph_rows。 */
     console_puts(
-        "\x1b[38;2;86;220;255m ██   ██  █████    ████    ████ \r\n"
-        "\x1b[38;2;90;190;255m ██   ██  ██  ██  ██  ██  ██    \r\n"
-        "\x1b[38;2;96;160;255m ███████  █████   ██  ██   ████ \r\n"
-        "\x1b[38;2;104;136;255m ██   ██  ██  ██  ██  ██      ██\r\n"
-        "\x1b[38;2;112;116;255m ██   ██  █████    ████    ████ \r\n"
+        "\x1b[38;2;86;220;255m ██╗  ██╗██████╗  ██████╗ ███████╗ \r\n"
+        "\x1b[38;2;90;190;255m ██║  ██║██╔══██╗██╔═══██╗██╔════╝\r\n"
+        "\x1b[38;2;96;160;255m ███████║██████╔╝██║   ██║███████╗\r\n"
+        "\x1b[38;2;104;136;255m ██╔══██║██╔══██╗██║   ██║╚════██║\r\n"
+        "\x1b[38;2;112;116;255m ██║  ██║██████╔╝╚██████╔╝███████║\r\n"
+        "\x1b[38;2;112;116;255m╚═╝  ╚═╝╚═════╝  ╚═════╝ ╚══════╝\r\n"
         "\x1b[0m"
         "\x1b[1m\x1b[38;2;255;138;76m  HBOS\x1b[0m"
         "\x1b[38;2;150;155;170m  " HBOS_VERSION_TAG "  ·  64-bit x86_64\x1b[0m\r\n"
@@ -1210,8 +1215,16 @@ void shell_run(void) {
     // (src/tools/system.c) or the HIVE Settings app can change it afterwards.
     // Picking GUI also means a key is pressed before the GUI's mouse_init
     // runs, which keeps the PS/2 controller state clean.
+    if (vfs_lookup("/etc/hbos-tui-chat")) {
+        console_puts("[BOOT] HBOS AI TUI Chat\r\n");
+        cmd_execute("run /usr/bin/hbos-tui-chat");
+    } else {
 #if HBOS_ENABLE_GUI
     if (vfs_lookup("/etc/hbos-autostart")) {
+        if (vfs_lookup("/etc/hbos-kde-auto")) {
+            console_puts("[BOOT] KDE autostart\r\n");
+            cmd_execute("kde");
+        } else {
         /* 开机询问：进命令行还是直接进 KDE。
          * 进命令行之后随时可以输入 `kde` 再进桌面（见 src/tools/gui.c 的 cmd_kde）。 */
         console_puts(
@@ -1231,6 +1244,7 @@ void shell_run(void) {
                 console_puts("Shell\r\n\r\n");
                 break;
             }
+        }
         }
     } else {
     int startup_pref = shell_get_startup_pref();
@@ -1268,6 +1282,7 @@ void shell_run(void) {
         "直接进入命令行 Shell。\x1b[0m\r\n\r\n"
     );
 #endif
+    }
 
     while (1) {
         if (shell_exit_flag) {

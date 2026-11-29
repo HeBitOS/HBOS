@@ -1,6 +1,6 @@
 /**
  * @file    psa_crypto_config.h
- * @brief   导出 42 个接口（0 类型 / 42 宏 / 0 函数）
+ * @brief   导出 44 个接口（0 类型 / 44 宏 / 0 函数）
  *
  * @layer   net
  * @owner   src/net/
@@ -22,6 +22,8 @@
  *         PSA_WANT_ALG_SHA_512          常量 / 特性宏
  *         PSA_WANT_ALG_TLS12_PRF        常量 / 特性宏
  *         PSA_WANT_ECC_SECP_R1_256      常量 / 特性宏
+ *         PSA_WANT_ECC_SECP_R1_384      常量 / 特性宏
+ *         PSA_WANT_ECC_SECP_R1_521      常量 / 特性宏
  *         PSA_WANT_KEY_TYPE_AES         常量 / 特性宏
  *         PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY  常量 / 特性宏
  *         PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_BASIC  常量 / 特性宏
@@ -69,6 +71,8 @@
 #define PSA_WANT_ALG_SHA_512                    1
 #define PSA_WANT_ALG_TLS12_PRF                  1
 #define PSA_WANT_ECC_SECP_R1_256                1
+#define PSA_WANT_ECC_SECP_R1_384                1
+#define PSA_WANT_ECC_SECP_R1_521                1
 #define PSA_WANT_KEY_TYPE_AES                   1
 #define PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY        1
 #define PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_BASIC    1

@@ -24,6 +24,7 @@
 #include "core/cpu.h"
 #include "core/vmm.h"
 #include "core/pmm.h"
+#include "smp.h"
 #include "fd.h"
 #include "string.h"
 #include "acpi.h"
@@ -87,10 +88,7 @@ static int protect_user_range(uint64_t address, size_t length,
         (void)0;
     }
     uint64_t flags = vm_protection_flags(protection);
-    for (uint64_t offset = 0; offset < rounded; offset += PAGE_SIZE) {
-        if (!vmm_get_phys(address + offset)) continue;
-        (void)vmm_protect_page(address + offset, flags);
-    }
+    vmm_protect_range(address, rounded, flags);
     return 0;
 }
 
@@ -352,11 +350,23 @@ static uint64_t linux_prlimit64(int pid, unsigned int resource,
 
 static uint64_t linux_getrusage(int who, linux_x86_rusage_t *usage) {
     if (!usage) return (uint64_t)(-EFAULT);
+    if (!linux_user_range_writable((uint64_t)(uintptr_t)usage, sizeof(*usage)))
+        return (uint64_t)(-EFAULT);
     if (who != 0 && who != -1 && who != 1)
         return (uint64_t)(-EINVAL);
     memset(usage, 0, sizeof(*usage));
-    /* CPU-time accounting is not yet per-task.  Zero is a valid conservative
-     * value; context-switch counters can be added without changing the ABI. */
+    task_t *cur = task_current();
+    if (cur) {
+        if (who == -1) {
+            uint64_t pages = __atomic_load_n(&cur->child_peak_rss_pages,
+                                             __ATOMIC_RELAXED);
+            usage->max_resident_set = (int64_t)(pages * (PAGE_SIZE / 1024ULL));
+        } else if (cur->mm) {
+            uint64_t pages = __atomic_load_n(&cur->mm->peak_rss_pages,
+                                             __ATOMIC_RELAXED);
+            usage->max_resident_set = (int64_t)(pages * (PAGE_SIZE / 1024ULL));
+        }
+    }
     return 0;
 }
 
@@ -458,45 +468,117 @@ typedef struct {
     int64_t nanoseconds;
 } linux_x86_timespec_t;
 
+static inline uint64_t hbos_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void hbos_cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
+                              uint32_t *ecx, uint32_t *edx) {
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(0));
+}
+
+static uint64_t detect_tsc_hz(void) {
+    uint32_t eax, ebx, ecx, edx;
+    hbos_cpuid(0, &eax, &ebx, &ecx, &edx);
+    uint32_t max_basic = eax;
+    if (max_basic >= 0x15U) {
+        hbos_cpuid(0x15U, &eax, &ebx, &ecx, &edx);
+        if (eax > 0 && ebx > 0) {
+            uint64_t crystal = ecx ? (uint64_t)ecx : 24000000ULL;
+            return (crystal * (uint64_t)ebx) / (uint64_t)eax;
+        }
+    }
+    hbos_cpuid(0x40000000U, &eax, &ebx, &ecx, &edx);
+    if (eax >= 0x40000010U &&
+        ebx == 0x4b4d564bU && ecx == 0x564b4d56U && edx == 0x4dU) {
+        hbos_cpuid(0x40000010U, &eax, &ebx, &ecx, &edx);
+        if (eax > 0) return (uint64_t)eax * 1000ULL;
+    }
+    if (max_basic >= 0x16U) {
+        hbos_cpuid(0x16U, &eax, &ebx, &ecx, &edx);
+        if ((eax & 0xFFFFU) > 0) return (uint64_t)(eax & 0xFFFFU) * 1000000ULL;
+    }
+    uint64_t rflags = 0;
+    __asm__ volatile("pushfq; pop %0" : "=r"(rflags));
+    __asm__ volatile("sti" ::: "memory");
+    uint32_t freq = pit_get_frequency_hz();
+    if (!freq) freq = 100;
+    uint64_t t0 = pit_get_ticks();
+    while (pit_get_ticks() == t0) __asm__ volatile("pause");
+    uint64_t r0 = hbos_rdtsc();
+    uint64_t t1 = pit_get_ticks();
+    while (pit_get_ticks() < t1 + 5) __asm__ volatile("pause");
+    uint64_t r1 = hbos_rdtsc();
+    if (!(rflags & 0x200ULL)) __asm__ volatile("cli" ::: "memory");
+    uint64_t hz = ((r1 - r0) * (uint64_t)freq) / 5ULL;
+    return hz ? hz : 2000000000ULL;
+}
+
 static int linux_clock_now(int clock_id, linux_x86_timespec_t *time) {
     static uint64_t realtime_epoch_base;
-    static uint64_t realtime_tick_base;
+    static uint64_t realtime_ns_base;
     static bool realtime_initialized;
+    static uint64_t tsc_hz;
+    static uint64_t tsc_base;
+    static uint64_t mono_base_ns;
+    static volatile int tsc_state; /* 0=uninit, 1=initing, 2=ready */
     if (!time) return -EFAULT;
-    uint32_t frequency = pit_get_frequency_hz();
-    uint64_t ticks = pit_get_ticks();
-    uint64_t uptime_seconds = frequency ? ticks / frequency : 0;
-    uint64_t remainder = frequency ? ticks % frequency : 0;
-    uint64_t nanoseconds = frequency ?
-        remainder * 1000000000ULL / frequency : 0;
+
+    if (__atomic_load_n(&tsc_state, __ATOMIC_ACQUIRE) != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&tsc_state, &expected, 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            uint32_t frequency = pit_get_frequency_hz();
+            uint64_t ticks = pit_get_ticks();
+            mono_base_ns = frequency ?
+                (uint64_t)(((__uint128_t)ticks * 1000000000ULL) / frequency) : 0;
+            tsc_hz = detect_tsc_hz();
+            tsc_base = hbos_rdtsc();
+            console_puts("[TSC] hz=");
+            trace_put_udec(tsc_hz);
+            console_putchar('\n');
+            __atomic_store_n(&tsc_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&tsc_state, __ATOMIC_ACQUIRE) != 2)
+                __asm__ volatile("pause");
+        }
+    }
+
+    uint64_t now_tsc = hbos_rdtsc();
+    uint64_t delta = (now_tsc >= tsc_base) ? (now_tsc - tsc_base) : 0;
+    uint64_t mono_ns = mono_base_ns +
+        (uint64_t)(((__uint128_t)delta * 1000000000ULL) / tsc_hz);
+
     switch (clock_id) {
         case 0: /* CLOCK_REALTIME */
         case 5: /* CLOCK_REALTIME_COARSE */
             if (!realtime_initialized) {
                 realtime_epoch_base = rtc_timestamp();
-                realtime_tick_base = ticks;
+                realtime_ns_base = mono_ns;
                 realtime_initialized = true;
             }
-            if (frequency) {
-                uint64_t elapsed = ticks - realtime_tick_base;
+            {
+                uint64_t elapsed_ns = (mono_ns >= realtime_ns_base) ?
+                    (mono_ns - realtime_ns_base) : 0;
                 time->seconds = (int64_t)(realtime_epoch_base +
-                                           elapsed / frequency);
+                                           elapsed_ns / 1000000000ULL);
                 time->nanoseconds = (clock_id == 5) ? 0 :
-                    (int64_t)((elapsed % frequency) * 1000000000ULL /
-                              frequency);
-            } else {
-                time->seconds = (int64_t)realtime_epoch_base;
-                time->nanoseconds = 0;
+                    (int64_t)(elapsed_ns % 1000000000ULL);
             }
             return 0;
         case 1: /* CLOCK_MONOTONIC */
-        case 2: /* CLOCK_PROCESS_CPUTIME_ID: conservative uptime baseline */
+        case 2: /* CLOCK_PROCESS_CPUTIME_ID */
         case 3: /* CLOCK_THREAD_CPUTIME_ID */
         case 4: /* CLOCK_MONOTONIC_RAW */
         case 6: /* CLOCK_MONOTONIC_COARSE */
         case 7: /* CLOCK_BOOTTIME */
-            time->seconds = (int64_t)uptime_seconds;
-            time->nanoseconds = (clock_id == 6) ? 0 : (int64_t)nanoseconds;
+            time->seconds = (int64_t)(mono_ns / 1000000000ULL);
+            time->nanoseconds = (clock_id == 6) ? 0 :
+                (int64_t)(mono_ns % 1000000000ULL);
             return 0;
         default:
             return -EINVAL;
@@ -590,10 +672,12 @@ static int linux_va_range_free(task_t *owner, uint64_t address, size_t pages) {
  * 不能逐页扫：PartitionAlloc 那个 32 GiB 预留区就有 840 万页，TCG 下每
  * 次 mmap 扫一遍等于卡死。这里改成"按 VMA 跳跃"：撞到哪个区就跳到它的
  * 末尾，只有确认无 VMA 覆盖时才逐页核对残留页表项。 */
-static uint64_t linux_va_find_free(task_t *owner, size_t pages,
-                                   uint64_t limit) {
+static uint64_t linux_va_find_free_aligned(task_t *owner, size_t pages,
+                                           uint64_t limit, uint64_t align) {
+    if (align < PAGE_SIZE) align = PAGE_SIZE;
+    uint64_t align_mask = align - 1;
     uint64_t span = (uint64_t)pages * PAGE_SIZE;
-    uint64_t candidate = 0x0000100000000000ULL;
+    uint64_t candidate = (0x0000100000000000ULL + align_mask) & ~align_mask;
     for (int hops = 0; hops < 65536; hops++) {
         if (candidate >= limit || span >= limit - candidate) return 0;
         uint64_t skip_to = 0;
@@ -605,7 +689,7 @@ static uint64_t linux_va_find_free(task_t *owner, size_t pages,
             }
         }
         if (skip_to) {
-            candidate = (skip_to + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+            candidate = (skip_to + align_mask) & ~align_mask;
             continue;
         }
         uint64_t mapped = 0;
@@ -613,12 +697,19 @@ static uint64_t linux_va_find_free(task_t *owner, size_t pages,
             if (vmm_get_phys(va)) { mapped = va; break; }
         }
         if (!mapped) return candidate;
-        candidate = mapped + PAGE_SIZE;
+        candidate = (mapped + PAGE_SIZE + align_mask) & ~align_mask;
     }
     return 0;
 }
 
+static uint64_t linux_va_find_free(task_t *owner, size_t pages,
+                                   uint64_t limit) {
+    return linux_va_find_free_aligned(owner, pages, limit, PAGE_SIZE);
+}
+
 static uint64_t linux_madvise(uint64_t address, uint64_t length, int advice) {
+    task_mm_t *locked_mm __attribute__((cleanup(task_mm_unlock))) =
+        task_mm_lock_current();
     if (address & (PAGE_SIZE - 1)) return (uint64_t)(-EINVAL);
     if (!length) return 0;
     if (address >= 0x0000800000000000ULL ||
@@ -641,6 +732,37 @@ static uint64_t linux_madvise(uint64_t address, uint64_t length, int advice) {
      * 返回非 0 直接触发它的 CHECK → int3。 */
     if (advice == 4 || advice == 8) {
         task_t *current = task_current();
+        if (current && current->mm) {
+            bool all_anon = true;
+            for (uint64_t off = 0; off < rounded; ) {
+                uint64_t va = address + off;
+                vm_area_t *hit = NULL;
+                for (vm_area_t *area = current->mm->areas; area;
+                     area = area->next) {
+                    if (va >= area->start && va < area->end) {
+                        hit = area;
+                        break;
+                    }
+                }
+                if (hit && hit->backing_type != VM_BACKING_ANONYMOUS) {
+                    all_anon = false;
+                    break;
+                }
+                if (hit && hit->end > va) {
+                    uint64_t step = hit->end - va;
+                    if (step > rounded - off) step = rounded - off;
+                    off += step;
+                } else {
+                    off += PAGE_SIZE;
+                }
+            }
+            if (all_anon && advice == 4) {
+                size_t freed = vmm_release_range(
+                    address, (size_t)(rounded / PAGE_SIZE));
+                if (freed) task_mm_rss_sub(current->mm, freed);
+                return 0;
+            }
+        }
         for (uint64_t offset = 0; offset < rounded; offset += PAGE_SIZE) {
             uint64_t virtual_page = address + offset;
             bool file_snapshot = false;
@@ -654,10 +776,6 @@ static uint64_t linux_madvise(uint64_t address, uint64_t length, int advice) {
                     break;
                 }
             }
-            /* Without demand paging there is no safe way to discard a file
-             * snapshot and fault it back in. MADV_* is advisory, so retaining
-             * those bytes is preferable to silently replacing executable or
-             * library contents with zeroes. */
             if (!file_snapshot &&
                 (vmm_get_page_flags(virtual_page) & VMM_OWNED)) {
                 int private_result = vmm_make_page_private(virtual_page);
@@ -687,6 +805,28 @@ typedef struct {
     uint64_t rsp;
     uint64_t ss;
 } linux_x86_syscall_return_frame_t;
+
+/* Called only if the architectural return selectors were corrupted. Keep this
+ * on the serial-only panic path: the regular console and scheduler may be the
+ * source of the corruption. */
+void linux_syscall_bad_return_frame(
+    const linux_x86_syscall_return_frame_t *frame) {
+    task_t *task = task_current();
+    __asm__ volatile("cli" ::: "memory");
+    smp_panic_puts("\n[BAD_LINUX_IRET] task=");
+    if (task) smp_panic_puts(task->name);
+    else smp_panic_puts("<none>");
+    smp_panic_puts(" pid=");
+    smp_panic_hex(task ? task_get_process_id() : 0);
+    smp_panic_puts(" rip="); smp_panic_hex(frame->rip);
+    smp_panic_puts(" cs="); smp_panic_hex(frame->cs);
+    smp_panic_puts(" flags="); smp_panic_hex(frame->rflags);
+    smp_panic_puts(" rsp="); smp_panic_hex(frame->rsp);
+    smp_panic_puts(" ss="); smp_panic_hex(frame->ss);
+    smp_panic_puts(" retval="); smp_panic_hex(frame->call.nr);
+    smp_panic_puts("\n");
+    for (;;) __asm__ volatile("hlt");
+}
 
 #define LINUX_SA_RESTORER  0x04000000ULL
 #define LINUX_SA_SIGINFO   0x00000004ULL
@@ -741,13 +881,138 @@ typedef struct {
     (sizeof(linux_x86_rt_sigframe_t))
 #define LINUX_SIGINFO_NEST_MAX 8
 
+int task_handle_demand_fault(uint64_t fault_addr, uint64_t err_code) {
+    if (fault_addr < PAGE_SIZE || fault_addr >= 0x0000800000000000ULL)
+        return 0;
+    task_mm_t *mm = task_mm_lock_current();
+    if (!mm) return 0;
+
+    if (vmm_get_phys(fault_addr)) {
+        task_mm_unlock(&mm);
+        return 1;
+    }
+
+    vm_area_t *found = NULL;
+    for (vm_area_t *a = mm->areas; a; a = a->next) {
+        if (fault_addr >= a->start && fault_addr < a->end) {
+            found = a;
+            break;
+        }
+    }
+    if (!found || found->prot == 0) {
+        task_mm_unlock(&mm);
+        return 0;
+    }
+    if ((err_code & 0x02U) && !(found->prot & 0x02U)) {
+        task_mm_unlock(&mm);
+        return 0;
+    }
+
+    if (found->backing_type == VM_BACKING_VFS_PRIVATE && found->backing_node) {
+        vfs_node_t *node = found->backing_node;
+        uint64_t va_4k = fault_addr & ~(uint64_t)(PAGE_SIZE - 1);
+        uint64_t file_off = found->backing_offset + (va_4k - found->start);
+        uint64_t flags = VMM_P | VMM_U | VMM_OWNED;
+        if (found->prot & 0x02U) flags |= VMM_W;
+        if (!(found->prot & 0x04U)) flags |= VMM_NX;
+        task_mm_unlock(&mm);
+
+        uint64_t phys = pmm_alloc_page();
+        if (!phys) return -1;
+        memset((void *)(uintptr_t)phys, 0, PAGE_SIZE);
+        uint32_t copy = PAGE_SIZE;
+        if (file_off < node->size) {
+            uint64_t avail = node->size - file_off;
+            if (avail < copy) copy = (uint32_t)avail;
+        } else {
+            copy = 0;
+        }
+        if (copy) {
+            uint64_t irq_flags;
+            __asm__ volatile("pushfq; popq %0" : "=r"(irq_flags) :: "memory");
+            if ((err_code & 0x04U) && !(irq_flags & 0x200ULL))
+                __asm__ volatile("sti" ::: "memory");
+            int got = vfs_read(node, (uint32_t)file_off,
+                               (void *)(uintptr_t)phys, copy);
+            if ((err_code & 0x04U) && !(irq_flags & 0x200ULL))
+                __asm__ volatile("cli" ::: "memory");
+            if (got < 0 || (uint32_t)got != copy) {
+                pmm_free_page(phys);
+                return -1;
+            }
+        }
+
+        mm = task_mm_lock_current();
+        if (!mm) {
+            pmm_free_page(phys);
+            return -1;
+        }
+        if (vmm_get_phys(va_4k)) {
+            pmm_free_page(phys);
+            task_mm_unlock(&mm);
+            return 1;
+        }
+        if (vmm_map_page(va_4k, phys, flags) != 0) {
+            pmm_free_page(phys);
+            task_mm_unlock(&mm);
+            return -1;
+        }
+        task_mm_rss_add(mm, 1);
+        task_mm_unlock(&mm);
+        return 1;
+    }
+
+    if (found->backing_type != VM_BACKING_ANONYMOUS) {
+        task_mm_unlock(&mm);
+        return 0;
+    }
+
+    uint64_t flags = VMM_P | VMM_U | VMM_OWNED;
+    if (found->prot & 0x02U) flags |= VMM_W;
+    if (!(found->prot & 0x04U)) flags |= VMM_NX;
+
+    if ((found->end - found->start) >= (68ULL * 1024 * 1024)) {
+        uint64_t va_2m = fault_addr & ~0x1FFFFFULL;
+        if (va_2m >= found->start && va_2m + 0x200000ULL <= found->end &&
+            !vmm_pde_present(va_2m)) {
+            uint64_t phys = pmm_alloc_aligned_blocks(512, 512);
+            if (phys) {
+                memset((void *)(uintptr_t)phys, 0, 0x200000ULL);
+                if (vmm_map_huge_2mb(va_2m, phys, flags) == 0) {
+                    task_mm_rss_add(mm, 512);
+                    task_mm_unlock(&mm);
+                    return 1;
+                }
+                pmm_free_blocks(phys, 512);
+            }
+        }
+    }
+
+    uint64_t va_4k = fault_addr & ~(uint64_t)(PAGE_SIZE - 1);
+    uint64_t phys = pmm_alloc_page();
+    if (!phys) {
+        task_mm_unlock(&mm);
+        return -1;
+    }
+    memset((void *)(uintptr_t)phys, 0, PAGE_SIZE);
+    if (vmm_map_page(va_4k, phys, flags) != 0) {
+        pmm_free_page(phys);
+        task_mm_unlock(&mm);
+        return -1;
+    }
+    task_mm_rss_add(mm, 1);
+    task_mm_unlock(&mm);
+    return 1;
+}
+
 static int linux_user_range_mapped(uint64_t address, uint64_t length) {
     if (!address || !length || address >= 0x0000800000000000ULL ||
         length > 0x0000800000000000ULL - address)
         return 0;
     uint64_t end = address + length - 1;
     for (uint64_t page = address & ~0xfffULL;; page += 0x1000ULL) {
-        if (!vmm_get_phys(page)) return 0;
+        if (!vmm_get_phys(page) && task_handle_demand_fault(page, 0) <= 0)
+            return 0;
         if (page >= (end & ~0xfffULL)) break;
     }
     return 1;
@@ -2322,6 +2587,13 @@ void linux_getfl_trace_dump(void) {
  *
  * 只记失败，不记成功 —— 成功路径太吵，会把关键行冲掉。 */
 static void linux_open_fail_log(const char *path, int flags, int error) {
+    static volatile uint32_t budget = 128;
+    if (error == ENOENT || error == EEXIST || error == ENOTDIR) return;
+    uint32_t remaining = __atomic_load_n(&budget, __ATOMIC_RELAXED);
+    while (remaining && !__atomic_compare_exchange_n(
+               &budget, &remaining, remaining - 1, 0,
+               __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+    if (!remaining) return;
     console_puts("[OPEN-FAIL] path=");
     console_puts(path ? path : "(null)");
     console_puts(" flags=0x");
@@ -2627,6 +2899,69 @@ static uint64_t linux_pread64(int fd, void *buffer, uint64_t count,
     return result < 0 ? (uint64_t)(-EIO) : (uint64_t)result;
 }
 
+static int64_t linux_socket_io_write(int fd, const void *buffer,
+                                     size_t count);
+static int64_t linux_socket_io_read(int fd, void *buffer, size_t count);
+
+/* Chromium uses sendfile for some local resource copies. Keep each transfer
+ * bounded so a single syscall cannot monopolize the cooperative kernel. */
+static int64_t linux_sendfile(int out_fd, int in_fd, uint64_t offset_ptr,
+                              uint64_t count) {
+    if (out_fd < 0 || out_fd >= POSIX_MAX_FDS ||
+        in_fd < 0 || in_fd >= POSIX_MAX_FDS)
+        return -EBADF;
+    task_t *task = task_current();
+    if (!task || !task->fd_table ||
+        !task->fd_table->entries[in_fd].used ||
+        !task->fd_table->entries[out_fd].used)
+        return -EBADF;
+    if (count == 0) return 0;
+
+    const size_t buffer_size = 16384;
+    uint8_t *buffer = (uint8_t *)kmalloc(buffer_size);
+    if (!buffer) return -ENOMEM;
+    size_t want = count > buffer_size ? buffer_size : (size_t)count;
+    fd_entry_t *input = &task->fd_table->entries[in_fd];
+    int64_t got;
+    if (offset_ptr) {
+        off_t offset = *(off_t *)(uintptr_t)offset_ptr;
+        if (offset < 0) return -EINVAL;
+        got = (int64_t)linux_pread64(in_fd, buffer, want,
+                                     (uint64_t)offset);
+    } else if (input->type == FD_SOCKET) {
+        got = linux_socket_io_read(in_fd, buffer, want);
+    } else if (input->type == FD_UNIX || input->type == FD_PIPE ||
+               input->type == FD_EVENT || input->type == FD_MEMFD ||
+               input->type == FD_INOTIFY || input->type == FD_TIMER ||
+               input->type == FD_SIGNALFD) {
+        got = linux_compat_read(in_fd, buffer, want);
+    } else {
+        got = read(in_fd, buffer, want);
+        if (got < 0) got = -errno;
+    }
+    if (got <= 0) {
+        kfree(buffer);
+        return got;
+    }
+
+    fd_entry_t *output = &task->fd_table->entries[out_fd];
+    int64_t sent;
+    if (output->type == FD_SOCKET)
+        sent = linux_socket_io_write(out_fd, buffer, (size_t)got);
+    else if (output->type == FD_UNIX || output->type == FD_PIPE ||
+             output->type == FD_EVENT || output->type == FD_MEMFD ||
+             output->type == FD_INOTIFY)
+        sent = linux_compat_write(out_fd, buffer, (size_t)got);
+    else {
+        sent = write(out_fd, buffer, (size_t)got);
+        if (sent < 0) sent = -errno;
+    }
+    if (sent > 0 && offset_ptr)
+        *(off_t *)(uintptr_t)offset_ptr += (off_t)sent;
+    kfree(buffer);
+    return sent;
+}
+
 /* pwrite64：sqlite 的 xWrite 走的就是它（日志里 nr=18 标 unimplemented
  * 之后，History/UKM 数据库立刻 "disk I/O error"）。与 pread64 对称：memfd
  * 走兼容层，普通文件直接 vfs_write，偏移由参数给、不动 fd 的当前位置。 */
@@ -2693,11 +3028,161 @@ static uint64_t linux_fallocate(int fd, int mode, uint64_t offset,
     return 0;
 }
 
+static fd_entry_t *linux_udp_entry(int fd) {
+    task_t *task = task_current();
+    if (!task || !task->fd_table || fd < 0 || fd >= POSIX_MAX_FDS) return NULL;
+    fd_entry_t *entry = &task->fd_table->entries[fd];
+    return entry->used && entry->type == FD_UDP ? entry : NULL;
+}
+
+static int linux_udp_address(const void *address, uint64_t length,
+                             uint32_t *ip, uint16_t *port) {
+    if (!address || length < 8) return -EINVAL;
+    const uint8_t *bytes = address;
+    if (bytes[0] != 2 || bytes[1] != 0) return -EAFNOSUPPORT;
+    *port = ((uint16_t)bytes[2] << 8) | bytes[3];
+    *ip = ((uint32_t)bytes[4] << 24) | ((uint32_t)bytes[5] << 16) |
+          ((uint32_t)bytes[6] << 8) | bytes[7];
+    return 0;
+}
+
+static void linux_udp_export(void *address, uint32_t *length,
+                             uint32_t ip, uint16_t port) {
+    if (!address || !length) return;
+    uint8_t bytes[16] = {2, 0, (uint8_t)(port >> 8), (uint8_t)port,
+        (uint8_t)(ip >> 24), (uint8_t)(ip >> 16), (uint8_t)(ip >> 8),
+        (uint8_t)ip};
+    uint32_t count = *length < sizeof(bytes) ? *length : sizeof(bytes);
+    memcpy(address, bytes, count);
+    *length = sizeof(bytes);
+}
+
+static void linux_ipv4_be_export(void *address, uint32_t *length,
+                                 uint32_t ip_be32, uint16_t port_host) {
+    if (!address || !length) return;
+    uint8_t bytes[16] = {2, 0, (uint8_t)(port_host >> 8), (uint8_t)port_host};
+    memcpy(bytes + 4, &ip_be32, sizeof(ip_be32));
+    uint32_t count = *length < sizeof(bytes) ? *length : sizeof(bytes);
+    memcpy(address, bytes, count);
+    *length = sizeof(bytes);
+}
+
+static uint64_t linux_udp_io(int fd, void *data, uint64_t count, int flags,
+                             void *address, uint64_t address_arg,
+                             int send_operation) {
+    fd_entry_t *entry = linux_udp_entry(fd);
+    if (!entry) return (uint64_t)-EBADF;
+    if (!data && count) return (uint64_t)-EFAULT;
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    if (send_operation) {
+        if (address) {
+            int error = linux_udp_address(address, address_arg, &ip, &port);
+            if (error) return (uint64_t)(int64_t)error;
+        }
+        return (uint64_t)(int64_t)net_udp_send((int)entry->compat_id, ip,
+                                                port, data, (size_t)count);
+    }
+    for (;;) {
+        net_pump();
+        int received = net_udp_recv((int)entry->compat_id, data,
+                                    (size_t)count, &ip, &port, flags & 2);
+        if (received != -EAGAIN) {
+            if (received >= 0 && address && address_arg)
+                linux_udp_export(address, (uint32_t *)(uintptr_t)address_arg,
+                                 ip, port);
+            return (uint64_t)(int64_t)received;
+        }
+        if ((entry->flags & O_NONBLOCK) || (flags & 0x40))
+            return (uint64_t)-EAGAIN;
+        task_yield();
+    }
+}
+
 static uint64_t linux_message_io(int fd, linux_x86_msghdr_t *message,
                                  int flags, int send_operation) {
     if (!message || (!message->vectors && message->vector_count))
         return (uint64_t)(-EFAULT);
     if (message->vector_count > 1024) return (uint64_t)(-EINVAL);
+    if (linux_compat_netlink_is(fd)) {
+        size_t capacity = 0;
+        for (uint64_t i = 0; i < message->vector_count; i++) {
+            if (message->vectors[i].length > 65536 - capacity)
+                return (uint64_t)(-EMSGSIZE);
+            capacity += (size_t)message->vectors[i].length;
+        }
+        uint8_t *buffer = kmalloc(capacity ? capacity : 1);
+        if (!buffer) return (uint64_t)(-ENOMEM);
+        size_t offset = 0;
+        if (send_operation) {
+            for (uint64_t i = 0; i < message->vector_count; i++) {
+                size_t n = (size_t)message->vectors[i].length;
+                if (!message->vectors[i].base && n) {
+                    kfree(buffer);
+                    return (uint64_t)(-EFAULT);
+                }
+                memcpy(buffer + offset, message->vectors[i].base, n);
+                offset += n;
+            }
+        }
+        uint32_t name_length = (uint32_t)message->name_length;
+        long result = send_operation ?
+            linux_compat_netlink_sendto(fd, buffer, capacity, flags,
+                message->name, (size_t)message->name_length) :
+            linux_compat_netlink_recvfrom(fd, buffer, capacity, flags,
+                message->name, &name_length);
+        if (!send_operation && result >= 0) {
+            offset = 0;
+            for (uint64_t i = 0; i < message->vector_count &&
+                                  offset < (size_t)result; i++) {
+                size_t n = (size_t)message->vectors[i].length;
+                if (!message->vectors[i].base && n) break;
+                if (n > (size_t)result - offset)
+                    n = (size_t)result - offset;
+                memcpy(message->vectors[i].base, buffer + offset, n);
+                offset += n;
+            }
+            message->name_length = name_length;
+            message->control_length = 0;
+            message->flags = 0;
+        }
+        kfree(buffer);
+        return (uint64_t)(int64_t)result;
+    }
+    if (linux_udp_entry(fd)) {
+        size_t capacity = 0;
+        for (uint64_t i = 0; i < message->vector_count; i++) {
+            if (message->vectors[i].length > 65536 - capacity)
+                return (uint64_t)-EMSGSIZE;
+            capacity += (size_t)message->vectors[i].length;
+        }
+        uint8_t *buffer = kmalloc(capacity ? capacity : 1);
+        if (!buffer) return (uint64_t)-ENOMEM;
+        size_t offset = 0;
+        if (send_operation) {
+            for (uint64_t i = 0; i < message->vector_count; i++) {
+                size_t n = (size_t)message->vectors[i].length;
+                memcpy(buffer + offset, message->vectors[i].base, n);
+                offset += n;
+            }
+        }
+        uint64_t result = linux_udp_io(fd, buffer, capacity, flags,
+            message->name, send_operation ? message->name_length :
+            (uint64_t)(uintptr_t)&message->name_length, send_operation);
+        if (!send_operation && (int64_t)result >= 0) {
+            offset = 0;
+            for (uint64_t i = 0; i < message->vector_count && offset < result; i++) {
+                size_t n = (size_t)message->vectors[i].length;
+                if (n > result - offset) n = (size_t)result - offset;
+                memcpy(message->vectors[i].base, buffer + offset, n);
+                offset += n;
+            }
+            message->control_length = 0;
+            message->flags = 0;
+        }
+        kfree(buffer);
+        return result;
+    }
     int rights[64];
     uint64_t control_capacity = message->control_length;
     task_t *current = task_current();
@@ -2926,6 +3411,29 @@ static void trace_put_hex(uint64_t value) {
     while (n--) console_putchar(digits[n]);
 }
 
+static void trace_buffer_udec(char *buffer, uint32_t *length, uint64_t value) {
+    char digits[24];
+    uint32_t count = 0;
+    do {
+        digits[count++] = (char)('0' + (int)(value % 10));
+        value /= 10;
+    } while (value);
+    while (count) buffer[(*length)++] = digits[--count];
+}
+
+static void trace_buffer_hex(char *buffer, uint32_t *length, uint64_t value) {
+    static const char hex[] = "0123456789abcdef";
+    char digits[16];
+    uint32_t count = 0;
+    do {
+        digits[count++] = hex[value & 0xf];
+        value >>= 4;
+    } while (value);
+    buffer[(*length)++] = '0';
+    buffer[(*length)++] = 'x';
+    while (count) buffer[(*length)++] = digits[--count];
+}
+
 /* 静默 exit(0) 时只有"谁调用的"能定位。Linux syscall 返回帧的栈布局
  * （见 src/core/interrupt_asm.asm linux_syscall_entry）在 a0..a5 之后还
  * 依次保存 rcx/r11/rbx/rbp/r12..r15/rip/cs/rflags/rsp/ss，所以能从这里
@@ -2989,13 +3497,30 @@ static void linux_trace_unimplemented(uint64_t number,
         if (seen[number] >= 4) return;
         seen[number]++;
     }
-    console_puts("[LINUX_SYSCALL] unimplemented nr=");
-    trace_put_udec(number);
-    console_puts(" a0=");  trace_put_hex(frame->a0);
-    console_puts(" a1=");  trace_put_hex(frame->a1);
-    console_puts(" a2=");  trace_put_hex(frame->a2);
-    console_puts(" a3=");  trace_put_hex(frame->a3);
-    console_putchar('\n');
+    char line[256];
+    uint32_t length = 0;
+    const uint64_t *slots = (const uint64_t *)frame;
+    memcpy(line + length, "[LINUX_SYSCALL] unimplemented pid=", 34);
+    length += 34;
+    trace_buffer_udec(line, &length, task_get_process_id());
+    memcpy(line + length, " tid=", 5); length += 5;
+    trace_buffer_udec(line, &length, task_get_id());
+    memcpy(line + length, " cpu=", 5); length += 5;
+    trace_buffer_udec(line, &length, (uint64_t)(uint32_t)smp_cpu_index());
+    memcpy(line + length, " nr=", 4); length += 4;
+    trace_buffer_udec(line, &length, number);
+    memcpy(line + length, " rip=", 5); length += 5;
+    trace_buffer_hex(line, &length, slots[15]);
+    memcpy(line + length, " a0=", 4); length += 4;
+    trace_buffer_hex(line, &length, frame->a0);
+    memcpy(line + length, " a1=", 4); length += 4;
+    trace_buffer_hex(line, &length, frame->a1);
+    memcpy(line + length, " a2=", 4); length += 4;
+    trace_buffer_hex(line, &length, frame->a2);
+    memcpy(line + length, " a3=", 4); length += 4;
+    trace_buffer_hex(line, &length, frame->a3);
+    line[length++] = '\n';
+    console_write(line, length);
 }
 
 /* 文件映射失败的诊断输出。Chromium 的 MemoryMappedFile 只报
@@ -3040,9 +3565,21 @@ typedef struct {
  *   0=F_DUPFD 1=F_GETFD 2=F_SETFD 3=F_GETFL 4=F_SETFL 1030=F_DUPFD_CLOEXEC */
 static uint64_t linux_fcntl(int fd, int cmd, long argument) {
     task_t *cur = task_current();
-    if (!cur || !cur->fd_table || fd < 0 || fd >= POSIX_MAX_FDS ||
-        !cur->fd_table->entries[fd].used)
+    if (!cur || !cur->fd_table || fd < 0 || fd >= POSIX_MAX_FDS)
         return (uint64_t)(-EBADF);
+    if (!cur->fd_table->entries[fd].used) {
+        /* 进程初始 fd 0/1/2 在未显式重定向前直接落到内核 console，
+         * Linux/Node.js (node::PlatformInit) 会在启动时对 0/1/2 调
+         * fcntl(fd, F_GETFL) 并断言返回值 != -1。按 /dev/console 的
+         * O_RDWR 状态返回，防止 Node.js / Electron 断言崩溃。 */
+        if (fd >= 0 && fd <= 2) {
+            if (cmd == 1) return 0;              /* F_GETFD */
+            if (cmd == 2) return 0;              /* F_SETFD */
+            if (cmd == 3) return 2;              /* F_GETFL -> O_RDWR */
+            if (cmd == 4) return 0;              /* F_SETFL */
+        }
+        return (uint64_t)(-EBADF);
+    }
     fd_entry_t *entry = &cur->fd_table->entries[fd];
     switch (cmd) {
         case 0:                                       /* F_DUPFD */
@@ -3050,7 +3587,7 @@ static uint64_t linux_fcntl(int fd, int cmd, long argument) {
             int lowest = argument > 0 ? (int)argument : 0;
             if (lowest < 3) lowest = 3;
             for (int i = lowest; i < POSIX_MAX_FDS; i++) {
-                if (!cur->fd_table->entries[i].used) {
+                if (!__atomic_test_and_set(&cur->fd_table->entries[i].used, __ATOMIC_ACQUIRE)) {
                     cur->fd_table->entries[i] = *entry;
                     /* F_DUPFD 复制的是"文件描述符"，不是"打开标志"：
                      * Linux 上 F_DUPFD 的新 fd **不带** FD_CLOEXEC，只有
@@ -3074,7 +3611,7 @@ static uint64_t linux_fcntl(int fd, int cmd, long argument) {
              * 返回一个可用 fd 比返回错误安全得多：调用方要的是"一条可用的
              * 通道"，具体号码它并不关心。 */
             for (int i = 3; i < lowest && i < POSIX_MAX_FDS; i++) {
-                if (!cur->fd_table->entries[i].used) {
+                if (!__atomic_test_and_set(&cur->fd_table->entries[i].used, __ATOMIC_ACQUIRE)) {
                     cur->fd_table->entries[i] = *entry;
                     /* 同上面的解释：F_DUPFD 不带 FD_CLOEXEC，
                      * 只有 F_DUPFD_CLOEXEC 才带。 */
@@ -3251,6 +3788,7 @@ static int64_t linux_socket_io_write(int fd, const void *buffer,
     net_tcp_conn_t *conn = (net_tcp_conn_t *)entry->node;
     if (!conn) return -EPIPE;
     if (net_tcp_finish_connect(conn) == 1) return -EAGAIN;
+    if (count && !linux_user_range_mapped((uint64_t)buffer, count)) return -EFAULT;
     int ret = net_tcp_send(conn, (const uint8_t *)buffer, (uint32_t)count);
     if (ret < 0) return -EPIPE;
     return (int64_t)count;
@@ -3286,7 +3824,8 @@ static int64_t linux_socket_io_read(int fd, void *buffer, size_t count) {
     }
     if (net_tcp_finish_connect(conn) == 1) return -EAGAIN;
     uint32_t got = 0;
-    int ret = net_tcp_recv(conn, (uint8_t *)buffer, (uint32_t)count, &got, 10);
+    uint32_t rounds = (entry->flags & O_NONBLOCK) ? 0 : 10;
+    int ret = net_tcp_recv(conn, (uint8_t *)buffer, (uint32_t)count, &got, rounds);
     {
         static int rx_dbg;
         if (rx_dbg < 20) {
@@ -3319,19 +3858,21 @@ static int64_t linux_socket_io_read(int fd, void *buffer, size_t count) {
         }
         return -ECONNRESET;
     }
-    /* 没有数据时必须返回 -EAGAIN，而不是 0。
-     *
-     * 在 Linux 语义里 recv() 返回 0 表示"对端已优雅关闭"。这里返回 0 会让
-     * Chromium 认为响应体已经结束（或连接被关闭），表现就是页面永远停在
-     * "Loading..." / 空白 —— 实测 http://164.52.1.62/ 一直转圈，而同一台
-     * 机器上 HBOS 自带的 wget 对同一地址秒回 HTTP 403。
-     * 正确做法：无数据 → -EAGAIN，让调用方继续 poll 等待。 */
-    if (got == 0) return -EAGAIN;
+    /* Empty receive buffer is EAGAIN only while the peer is still open.
+     * Once FIN has been consumed, Linux recv() returns 0 (EOF); reporting
+     * EAGAIN here leaves Chromium waiting forever for the response to finish. */
+    if (got == 0)
+        return net_tcp_conn_open(conn) ? -EAGAIN : 0;
     return (int64_t)got;
 }
 
 static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
     if (!linux_frame) return (uint64_t)(-EFAULT);
+    task_t *diag_cur = task_current();
+    if (diag_cur) {
+        diag_cur->last_syscall_nr = linux_frame->nr;
+        diag_cur->last_syscall_a0 = linux_frame->a0;
+    }
     hbos_syscall_frame_t native = *linux_frame;
 
     switch (linux_frame->nr) {
@@ -3491,17 +4032,55 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
         case 33:  native.nr = HBOS_SYS_DUP2; break;
         case 35:  native.nr = HBOS_SYS_NANOSLEEP; break;
         case 39:  native.nr = HBOS_SYS_GETPID; break;
+        case 40:  return (uint64_t)linux_sendfile(
+                      (int)linux_frame->a0, (int)linux_frame->a1,
+                      linux_frame->a2, linux_frame->a3);
         case 41:  native.nr = HBOS_SYS_SOCKET; break;
-        case 42:  native.nr = HBOS_SYS_CONNECT; break;
+        case 42:
+            if (linux_udp_entry((int)linux_frame->a0)) {
+                uint32_t ip; uint16_t port;
+                int r=linux_udp_address((void *)linux_frame->a1,linux_frame->a2,&ip,&port);
+                fd_entry_t *e=linux_udp_entry((int)linux_frame->a0);
+                return (uint64_t)(int64_t)(r?r:net_udp_connect((int)e->compat_id,ip,port));
+            }
+            native.nr = HBOS_SYS_CONNECT; break;
         case 43:  native.nr = HBOS_SYS_ACCEPT; break;
-        case 44:  native.nr = HBOS_SYS_SEND; break;
-        case 45:  native.nr = HBOS_SYS_RECV; break;
+        case 44:
+            if (linux_udp_entry((int)linux_frame->a0))
+                return linux_udp_io((int)linux_frame->a0,
+                    (void *)linux_frame->a1, linux_frame->a2,
+                    (int)linux_frame->a3, (void *)linux_frame->a4,
+                    linux_frame->a5, 1);
+            if (linux_compat_netlink_is((int)linux_frame->a0))
+                return (uint64_t)(int64_t)linux_compat_netlink_sendto(
+                    (int)linux_frame->a0, (const void *)linux_frame->a1,
+                    (size_t)linux_frame->a2, (int)linux_frame->a3,
+                    (const void *)linux_frame->a4,
+                    (size_t)linux_frame->a5);
+            native.nr = HBOS_SYS_SEND; break;
+        case 45:
+            if (linux_udp_entry((int)linux_frame->a0))
+                return linux_udp_io((int)linux_frame->a0,
+                    (void *)linux_frame->a1, linux_frame->a2,
+                    (int)linux_frame->a3, (void *)linux_frame->a4,
+                    linux_frame->a5, 0);
+            if (linux_compat_netlink_is((int)linux_frame->a0))
+                return (uint64_t)(int64_t)linux_compat_netlink_recvfrom(
+                    (int)linux_frame->a0, (void *)linux_frame->a1,
+                    (size_t)linux_frame->a2, (int)linux_frame->a3,
+                    (void *)linux_frame->a4,
+                    (uint32_t *)(uintptr_t)linux_frame->a5);
+            native.nr = HBOS_SYS_RECV; break;
         case 46:
+            if(linux_udp_entry((int)linux_frame->a0))
+                return linux_message_io((int)linux_frame->a0,(linux_x86_msghdr_t *)linux_frame->a1,(int)linux_frame->a2,1);
             return linux_message_io(
                 (int)linux_frame->a0,
                 (linux_x86_msghdr_t *)linux_frame->a1,
                 (int)linux_frame->a2, 1);
         case 47:
+            if(linux_udp_entry((int)linux_frame->a0))
+                return linux_message_io((int)linux_frame->a0,(linux_x86_msghdr_t *)linux_frame->a1,(int)linux_frame->a2,0);
             return linux_message_io(
                 (int)linux_frame->a0,
                 (linux_x86_msghdr_t *)linux_frame->a1,
@@ -3518,6 +4097,9 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
             return linux_clone(
                 (linux_x86_syscall_return_frame_t *)linux_frame);
         case 57:
+            return linux_fork(
+                (linux_x86_syscall_return_frame_t *)linux_frame);
+        case 58:
             return linux_fork(
                 (linux_x86_syscall_return_frame_t *)linux_frame);
         case 59:  native.nr = HBOS_SYS_EXECVE; break;
@@ -3585,12 +4167,22 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
         }
         case 88:  native.nr = HBOS_SYS_SYMLINK; break;
         case 89:  native.nr = HBOS_SYS_READLINK; break;
-        case 90:  native.nr = HBOS_SYS_CHMOD; break;
+        case 90: {                                     /* chmod(path, mode) */
+            const char *p = (const char *)(uintptr_t)linux_frame->a0;
+            if (p && linux_compat_overlay_is_path(p)) return 0;
+            native.nr = HBOS_SYS_CHMOD;
+            break;
+        }
         case 91:                                       /* fchmod(fd, mode) */
             return 0;                                  /* 权限模型暂不区分 */
         case 95:                                       /* umask(mask) */
             return 022;
-        case 92:  native.nr = HBOS_SYS_CHOWN; break;
+        case 92: {                                     /* chown(path, uid, gid) */
+            const char *p = (const char *)(uintptr_t)linux_frame->a0;
+            if (p && linux_compat_overlay_is_path(p)) return 0;
+            native.nr = HBOS_SYS_CHOWN;
+            break;
+        }
         /* fchown/lchown：HBOS 的权限模型只有单用户，属主一律 root 且不可改；
          * 直接成功比 ENOSYS 安全（Chromium 装扩展/复制 profile 时会调）。 */
         case 93:
@@ -3655,6 +4247,13 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
             return linux_tgkill((int)linux_frame->a0,
                                 (int)linux_frame->a1,
                                 (int)linux_frame->a2);
+        /* io_uring is not implemented by HBOS.  Return ENOSYS explicitly so
+         * modern Chromium/Electron falls back to epoll/threaded I/O instead
+         * of reaching the generic unimplemented-syscall path. */
+        case 425: /* io_uring_setup */
+        case 426: /* io_uring_enter */
+        case 427: /* io_uring_register */
+            return (uint64_t)(-ENOSYS);
         case 247: {                                   /* waitid */
             int idtype = (int)linux_frame->a0;
             uint32_t id = (uint32_t)linux_frame->a1;
@@ -3812,6 +4411,13 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
         case 273: native.nr = HBOS_SYS_SET_ROBUST_LIST; break;
         case 274: native.nr = HBOS_SYS_GET_ROBUST_LIST; break;
         case 281: native.nr = HBOS_SYS_EPOLL_WAIT; break;
+        case 213: {                                   /* epoll_create(size) */
+            if ((int)linux_frame->a0 <= 0)
+                return (uint64_t)(-EINVAL);
+            native.nr = HBOS_SYS_EPOLL_CREATE1;
+            native.a0 = 0;
+            break;
+        }
         /* timerfd：Chromium 的帧调度/延时任务全靠它。原来 283/286/287
          * 根本没映射，直接落到 unimplemented 返回 ENOSYS —— 表现是
          * --screenshot 永远等不到合成器产帧而挂死（进程停在 task_yield
@@ -3896,6 +4502,29 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
         case 303:                                     /* name_to_handle_at */
         case 304:                                     /* open_by_handle_at */
             return (uint64_t)(-EOPNOTSUPP);
+        case 307: {                                   /* sendmmsg */
+            typedef struct {
+                linux_x86_msghdr_t msg_hdr;
+                uint32_t msg_len;
+                uint32_t pad;
+            } linux_x86_mmsghdr_t;
+            int fd = (int)linux_frame->a0;
+            linux_x86_mmsghdr_t *msgvec =
+                (linux_x86_mmsghdr_t *)(uintptr_t)linux_frame->a1;
+            uint32_t vlen = (uint32_t)linux_frame->a2;
+            int flags = (int)linux_frame->a3;
+            if (!msgvec && vlen) return (uint64_t)(-EFAULT);
+            if (vlen > 1024) vlen = 1024;
+            uint32_t sent = 0;
+            for (; sent < vlen; sent++) {
+                int64_t rc = (int64_t)linux_message_io(
+                    fd, &msgvec[sent].msg_hdr, flags, 1);
+                if (rc < 0)
+                    return sent ? (uint64_t)sent : (uint64_t)rc;
+                msgvec[sent].msg_len = (uint32_t)rc;
+            }
+            return (uint64_t)sent;
+        }
         case 85: {                                    /* creat(path, mode) */
             char path[VFS_MAX_NAME];
             int resolved = linux_resolve_at_path(
@@ -3912,6 +4541,11 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
         }
         case 140:                                     /* getpriority */
         case 141:                                     /* setpriority */
+            return 0;
+        case 149:                                     /* mlock */
+        case 150:                                     /* munlock */
+        case 151:                                     /* mlockall */
+        case 152:                                     /* munlockall */
             return 0;
 
         case 97: {                                    /* getrlimit */
@@ -4042,14 +4676,30 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
             }
             return 0;
         }
-        case 203: return 0;                           /* sched_setaffinity */
-        case 204: {                                   /* sched_getaffinity */
+        case 203: {                                   /* sched_setaffinity */
+            int pid = (int)linux_frame->a0;
             size_t size = (size_t)linux_frame->a1;
-            uint8_t *mask = (uint8_t *)(uintptr_t)linux_frame->a2;
-            if (!mask || size == 0) return (uint64_t)(-EINVAL);
+            const uint8_t *mask_ptr = (const uint8_t *)(uintptr_t)linux_frame->a2;
+            if (!mask_ptr || size == 0) return (uint64_t)(-EINVAL);
+            size_t copy_n = size > sizeof(uint64_t) ? sizeof(uint64_t) : size;
+            if (!linux_user_range_mapped((uint64_t)(uintptr_t)mask_ptr, copy_n))
+                return (uint64_t)(-EFAULT);
+            uint64_t mask = 0;
+            memcpy(&mask, mask_ptr, copy_n);
+            return (uint64_t)(int64_t)task_set_affinity(pid, mask);
+        }
+        case 204: {                                   /* sched_getaffinity */
+            int pid = (int)linux_frame->a0;
+            size_t size = (size_t)linux_frame->a1;
+            uint8_t *mask_ptr = (uint8_t *)(uintptr_t)linux_frame->a2;
+            if (!mask_ptr || size < sizeof(uint64_t)) return (uint64_t)(-EINVAL);
             if (size > 128) size = 128;
-            memset(mask, 0, size);
-            mask[0] = 0x01;                           /* 只有一个 CPU0 */
+            if (!linux_user_range_writable((uint64_t)(uintptr_t)mask_ptr, size))
+                return (uint64_t)(-EFAULT);
+            uint64_t mask = task_get_affinity(pid);
+            if (!mask) return (uint64_t)(-ESRCH);
+            memset(mask_ptr, 0, size);
+            memcpy(mask_ptr, &mask, sizeof(mask));
             return 8;
         }
 
@@ -4125,10 +4775,64 @@ static uint64_t linux_dispatch_body(hbos_syscall_frame_t *linux_frame) {
             break;
         }
 
+        case 434: {                                   /* pidfd_open */
+            int pid = (int)linux_frame->a0;
+            unsigned int flags = (unsigned int)linux_frame->a1;
+            if (flags != 0) return (uint64_t)(-EINVAL);
+            const task_t *target = pid > 0 ?
+                task_get_by_id((uint32_t)pid) : NULL;
+            if (!target) return (uint64_t)(-ESRCH);
+            task_t *current = task_current();
+            if (!current || !current->fd_table)
+                return (uint64_t)(-ESRCH);
+            for (int fd = 3; fd < POSIX_MAX_FDS; fd++) {
+                fd_entry_t *entry = &current->fd_table->entries[fd];
+                if (__atomic_test_and_set(&entry->used, __ATOMIC_ACQUIRE))
+                    continue;
+                memset((uint8_t *)entry + sizeof(entry->used), 0,
+                       sizeof(*entry) - sizeof(entry->used));
+                entry->used = true;
+                entry->type = FD_PIDFD;
+                entry->compat_id = (uint32_t)pid;
+                entry->flags = O_RDONLY | O_CLOEXEC;
+                linux_fdid_record(fd, "pidfd");
+                return (uint64_t)fd;
+            }
+            return (uint64_t)(-EMFILE);
+        }
+
         case 435:
             return linux_clone3(
                 (linux_x86_syscall_return_frame_t *)linux_frame,
                 (const void *)linux_frame->a0, linux_frame->a1);
+
+        case 436: {                                   /* close_range */
+            uint32_t first = (uint32_t)linux_frame->a0;
+            uint32_t last = (uint32_t)linux_frame->a1;
+            uint32_t flags = (uint32_t)linux_frame->a2;
+            if (first > last || (flags & ~6u))
+                return (uint64_t)(-EINVAL);
+            task_t *current = task_current();
+            if (!current || !current->fd_table)
+                return (uint64_t)(-ESRCH);
+            if (flags & 4u) {                         /* CLOSE_RANGE_CLOEXEC */
+                if (last >= POSIX_MAX_FDS) last = POSIX_MAX_FDS - 1;
+                for (uint32_t fd = first; fd <= last; fd++)
+                    if (current->fd_table->entries[fd].used)
+                        current->fd_table->entries[fd].flags |= O_CLOEXEC;
+                return 0;
+            }
+            if (first >= POSIX_MAX_FDS) return 0;
+            if (last >= POSIX_MAX_FDS) last = POSIX_MAX_FDS - 1;
+            for (uint32_t fd = first; fd <= last; fd++) {
+                if (!current->fd_table->entries[fd].used) continue;
+                hbos_syscall_frame_t close_frame = *linux_frame;
+                close_frame.nr = 3;
+                close_frame.a0 = fd;
+                (void)linux_dispatch_body(&close_frame);
+            }
+            return 0;
+        }
 
         /* rseq(2)。glibc 2.35+ 在 `__libc_setup_tls` 里**每次** dlopen / exec
          * 都会调一次，按"返回 ENOSYS 就彻底关闭 rseq"处理。我们已经不再
@@ -4219,8 +4923,9 @@ static int vm_unmap_area_range(task_mm_t *mm, uint64_t start, uint64_t end) {
         }
         uint64_t cut_start = start > area->start ? start : area->start;
         uint64_t cut_end = end < area->end ? end : area->end;
-        for (uint64_t page = cut_start; page < cut_end; page += PAGE_SIZE)
-            vmm_release_page(page);
+        size_t freed = vmm_release_range(
+            cut_start, (size_t)((cut_end - cut_start) / PAGE_SIZE));
+        if (freed) task_mm_rss_sub(mm, freed);
 
         if (cut_start == area->start && cut_end == area->end) {
             *link = area->next;
@@ -4270,10 +4975,42 @@ static int vm_allocate_owned_pages(uint64_t address, size_t pages) {
         if (!vmm_alloc_page_at(page, VMM_P | VMM_U | VMM_W)) break;
         memset((void *)(uintptr_t)page, 0, PAGE_SIZE);
     }
-    if (mapped == pages) return 0;
-    while (mapped)
-        vmm_release_page(address + --mapped * PAGE_SIZE);
+    if (mapped == pages) {
+        task_t *cur = task_current();
+        if (cur && cur->mm) task_mm_rss_add(cur->mm, pages);
+        return 0;
+    }
+    (void)vmm_release_range(address, mapped);
     return -ENOMEM;
+}
+
+static int vm_allocate_owned_pages_huge(uint64_t address, size_t pages) {
+    size_t mapped = 0;
+    const uint64_t huge_bytes = 2ULL * 1024 * 1024;
+    while (mapped + 512 <= pages &&
+           ((address + mapped * PAGE_SIZE) & (huge_bytes - 1)) == 0) {
+        uint64_t phys = pmm_alloc_aligned_blocks(512, 512);
+        if (!phys) break;
+        uint64_t va = address + mapped * PAGE_SIZE;
+        if (vmm_map_huge_2mb(va, phys,
+                             VMM_P | VMM_U | VMM_W | VMM_OWNED) != 0) {
+            pmm_free_blocks(phys, 512);
+            break;
+        }
+        memset((void *)(uintptr_t)va, 0, huge_bytes);
+        mapped += 512;
+    }
+    for (; mapped < pages; mapped++) {
+        uint64_t page = address + mapped * PAGE_SIZE;
+        if (!vmm_alloc_page_at(page, VMM_P | VMM_U | VMM_W)) {
+            (void)vmm_release_range(address, mapped);
+            return -ENOMEM;
+        }
+        memset((void *)(uintptr_t)page, 0, PAGE_SIZE);
+    }
+    task_t *cur = task_current();
+    if (cur && cur->mm) task_mm_rss_add(cur->mm, pages);
+    return 0;
 }
 
 static int vm_fill_vfs_snapshot(vfs_node_t *node, uint64_t address,
@@ -4351,6 +5088,69 @@ static int commit_and_protect_user_range(task_mm_t *mm, uint64_t address,
         return -EINVAL;
 
     uint64_t end = address + length;
+    /* Split/update anonymous VMAs intersecting [address, end) so PROT_NONE -> RW
+     * upgrades preserve lazy demand paging without allocating every byte up front. */
+    if (protection != 0) {
+        for (vm_area_t *area = mm->areas; area; ) {
+            vm_area_t *next_area = area->next;
+            if (area->backing_type == VM_BACKING_ANONYMOUS &&
+                area->prot == 0 && area->end > address && area->start < end) {
+                uint64_t os = area->start > address ? area->start : address;
+                uint64_t oe = area->end < end ? area->end : end;
+                if (os == area->start && oe == area->end) {
+                    area->prot = (uint32_t)protection;
+                } else if (os == area->start) {
+                    vm_area_t *suf = (vm_area_t *)kmalloc(sizeof(vm_area_t));
+                    if (suf) {
+                        memset(suf, 0, sizeof(*suf));
+                        suf->backing_type = VM_BACKING_ANONYMOUS;
+                        suf->prot = area->prot;
+                        suf->start = oe;
+                        suf->end = area->end;
+                        suf->next = area->next;
+                        area->end = oe;
+                        area->prot = (uint32_t)protection;
+                        area->next = suf;
+                    }
+                } else if (oe == area->end) {
+                    vm_area_t *suf = (vm_area_t *)kmalloc(sizeof(vm_area_t));
+                    if (suf) {
+                        memset(suf, 0, sizeof(*suf));
+                        suf->backing_type = VM_BACKING_ANONYMOUS;
+                        suf->prot = (uint32_t)protection;
+                        suf->start = os;
+                        suf->end = area->end;
+                        suf->next = area->next;
+                        area->end = os;
+                        area->next = suf;
+                    }
+                } else {
+                    vm_area_t *mid = (vm_area_t *)kmalloc(sizeof(vm_area_t));
+                    vm_area_t *suf = (vm_area_t *)kmalloc(sizeof(vm_area_t));
+                    if (mid && suf) {
+                        memset(mid, 0, sizeof(*mid));
+                        memset(suf, 0, sizeof(*suf));
+                        mid->backing_type = VM_BACKING_ANONYMOUS;
+                        mid->prot = (uint32_t)protection;
+                        mid->start = os;
+                        mid->end = oe;
+                        suf->backing_type = VM_BACKING_ANONYMOUS;
+                        suf->prot = area->prot;
+                        suf->start = oe;
+                        suf->end = area->end;
+                        suf->next = area->next;
+                        mid->next = suf;
+                        area->end = os;
+                        area->next = mid;
+                    } else {
+                        if (mid) kfree(mid);
+                        if (suf) kfree(suf);
+                    }
+                }
+            }
+            area = next_area;
+        }
+    }
     for (uint64_t page = address; page < end; page += PAGE_SIZE) {
         if (vmm_get_phys(page)) continue;
         vm_area_t *area = NULL;
@@ -4380,8 +5180,14 @@ static int commit_and_protect_user_range(task_mm_t *mm, uint64_t address,
          * 真出现空洞（不该发生）就跳过，让 mprotect 的权限变更照常生效，
          * 而不是把整段判死。 */
         if (area->backing_type == VM_BACKING_MEMFD) continue;
+        if (area->backing_type == VM_BACKING_ANONYMOUS && area->prot != 0) {
+            if (address <= area->start && end >= area->end)
+                area->prot = (uint32_t)protection;
+            continue;
+        }
         if (!vmm_alloc_page_at(page, VMM_P | VMM_U | VMM_W))
             return -ENOMEM;
+        task_mm_rss_add(mm, 1);
         memset((void *)(uintptr_t)page, 0, PAGE_SIZE);
         if ((area->backing_type == VM_BACKING_VFS_PRIVATE ||
              area->backing_type == VM_BACKING_VFS_SHARED) &&
@@ -4433,6 +5239,7 @@ static int map_user_heap_growth(uint64_t old_brk, uint64_t new_brk) {
         }
     }
     if (!first_allocated) return 0;
+    uint64_t added = 0;
     for (uint64_t va = first_allocated; va < va_end; va += PAGE_SIZE) {
         if (!vmm_alloc_page_at(va, VMM_P | VMM_W | VMM_U)) {
             for (uint64_t rollback = first_allocated;
@@ -4440,6 +5247,11 @@ static int map_user_heap_growth(uint64_t old_brk, uint64_t new_brk) {
                 vmm_release_page(rollback);
             return -1;
         }
+        added++;
+    }
+    {
+        task_t *cur = task_current();
+        if (cur && cur->mm && added) task_mm_rss_add(cur->mm, added);
     }
     return 0;
 }
@@ -4448,8 +5260,12 @@ static void unmap_user_heap_shrink(uint64_t old_brk, uint64_t new_brk) {
     if (new_brk >= old_brk) return;
     uint64_t release_start = align_page_up(new_brk);
     uint64_t release_end = align_page_up(old_brk);
-    for (uint64_t va = release_start; va < release_end; va += PAGE_SIZE)
-        vmm_release_page(va);
+    if (release_end > release_start) {
+        size_t freed = vmm_release_range(
+            release_start, (size_t)((release_end - release_start) / PAGE_SIZE));
+        task_t *cur = task_current();
+        if (cur && cur->mm && freed) task_mm_rss_sub(cur->mm, freed);
+    }
 }
 
 static uint64_t user_sbrk(intptr_t increment) {
@@ -4925,7 +5741,7 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                 return (uint64_t)(-EBADF);
             int newfd = -1;
             for (int i = 0; i < POSIX_MAX_FDS; i++) {
-                if (!cur->fd_table->entries[i].used) { newfd = i; break; }
+                if (!__atomic_test_and_set(&cur->fd_table->entries[i].used, __ATOMIC_ACQUIRE)) { newfd = i; break; }
             }
             if (newfd < 0) return (uint64_t)(-EMFILE);
             cur->fd_table->entries[newfd] = cur->fd_table->entries[oldfd];
@@ -5024,8 +5840,14 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             if (fd < 0 || fd >= POSIX_MAX_FDS)
                 return (uint64_t)(-EBADF);
             task_t *cur = task_current();
-            if (!cur || !cur->fd_table->entries[fd].used)
+            if (!cur) return (uint64_t)(-EBADF);
+            if (!cur->fd_table->entries[fd].used) {
+                if (fd >= 0 && fd <= 2) {
+                    if (cmd == 0) return 2; /* F_GETFL -> O_RDWR */
+                    return 0;
+                }
                 return (uint64_t)(-EBADF);
+            }
             switch (cmd) {
                 case 0:   /* F_GETFL：只返回状态位，语义与 linux_fcntl 一致 */
                     {
@@ -5123,6 +5945,44 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             vfs_node_t *node = vfs_lookup(exec_target);
             if (!node) return (uint64_t)(-ENOENT);
             if (node->type != VFS_NODE_FILE) return (uint64_t)(-EACCES);
+
+            /* Linux execve dispatches a text file beginning with #! through
+             * its interpreter.  The KDE image uses this for fastfetch,
+             * neofetch and the session scripts. */
+            {
+                uint8_t header[256];
+                int header_size = vfs_read(node, 0, header, sizeof(header) - 1);
+                if (header_size >= 2 && header[0] == '#' && header[1] == '!') {
+                    header[header_size] = '\0';
+                    char *line = (char *)header + 2;
+                    while (*line == ' ' || *line == '\t') line++;
+                    char *end = line;
+                    while (*end && *end != '\n' && *end != '\r' &&
+                           *end != ' ' && *end != '\t') end++;
+                    char saved = *end;
+                    *end = '\0';
+                    char interpreter_path[128];
+                    size_t interpreter_length = strlen(line);
+                    if (!interpreter_length || interpreter_length >= sizeof(interpreter_path))
+                        return (uint64_t)(-ENOEXEC);
+                    memcpy(interpreter_path, line, interpreter_length + 1);
+                    *end = saved;
+                    char *optional = end;
+                    while (*optional == ' ' || *optional == '\t') optional++;
+                    char *optional_end = optional;
+                    while (*optional_end && *optional_end != '\n' &&
+                           *optional_end != '\r' && *optional_end != ' ' &&
+                           *optional_end != '\t') optional_end++;
+                    *optional_end = '\0';
+                    vfs_node_t *interpreter = vfs_lookup(interpreter_path);
+                    if (!interpreter || interpreter->type != VFS_NODE_FILE)
+                        return (uint64_t)(-ENOENT);
+                    return (uint64_t)(int64_t)elf64_load_vfs_and_exec_script(
+                        interpreter, interpreter_path,
+                        optional[0] ? optional : NULL, exec_target,
+                        argv, envp);
+                }
+            }
             /* 把绝对路径交给 loader：/proc/<pid>/exe 需要它，Chromium
              * 靠 dirname(readlink(...)) 找 icudtl.dat / *.pak。 */
             /* 必须传**展开后**的路径:传字面量 "/proc/self/exe" 会让新进程的
@@ -5130,28 +5990,14 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
              * "/proc/self/exe",dirname 得到 /proc/self,icudtl.dat 与
              * *.pak 全部 ENOENT。 */
             elf_set_exec_path(exec_target);
-            /* 单核 + 软件渲染下，plasmashell 会和 Chromium/光栅化抢时间片，
-             * 实测面板要 400~600 秒才画出来。这里在内核侧直接给它最高
-             * 优先级（HBOS 的 task_set_priority 中 0 最高），
-             * 让面板尽早合成出来。setpriority(141) 目前仍是空实现，
-             * 用户态没法自己设，所以只能在这里做。 */
+            /* 严格优先级队列下，epoll_wait/poll 轮询通过 task_yield() 让出 CPU，
+             * 若把合成器放到更高严格优先级会饿死低优先级进程。因此所有交互进程保持
+             * prio 0 公平轮转，输入流畅度由 hbos_wl_fb 去串口刷屏 + 合批保障。 */
             {
-
-                const char *nm = exec_target;
-                int is_plasma = 0;
-                while (*nm) {
-                    if (nm[0]=='p'&&nm[1]=='l'&&nm[2]=='a'&&nm[3]=='s'&&nm[4]=='m'&&
-                        nm[5]=='a'&&nm[6]=='s'&&nm[7]=='h'&&nm[8]=='e'&&nm[9]=='l'&&
-                        nm[10]=='l') { is_plasma = 1; break; }
-                    nm++;
-                }
-                if (is_plasma) {
-                    extern void task_set_priority(task_t *, uint8_t);
-                    extern task_t *task_current(void);
-                    task_t *cur = task_current();
-                    if (cur) task_set_priority(cur, 0);
-                    console_puts("[PRIO] boost plasmashell -> 0\n");
-                }
+                extern void task_set_priority(task_t *, uint8_t);
+                extern task_t *task_current(void);
+                task_t *cur = task_current();
+                if (cur && cur->prio != 0) task_set_priority(cur, 0);
             }
             int ret = elf64_load_vfs_and_exec(node, argv, envp);
             if (ret < 0) {
@@ -5163,6 +6009,8 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                 console_puts(" path=");
                 for (int i = 0; exec_target[i] && i < 96; i++)
                     console_putchar(exec_target[i]);
+                console_puts(" reason=");
+                console_puts(elf64_last_error());
                 console_putchar('\n');
                 return (uint64_t)(-ENOEXEC);
             }
@@ -5288,6 +6136,8 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
         // 内存管理 (43-47)
         // ============================================================
         case HBOS_SYS_MMAP: {
+            task_mm_t *locked_mm __attribute__((cleanup(task_mm_unlock))) =
+                task_mm_lock_current();
             void *addr = (void *)f->a0;
             size_t len = (size_t)f->a1;
             int prot = (int)f->a2;
@@ -5336,13 +6186,19 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                       span > 0x0000800000000000ULL - (uint64_t)p))
                 return (uint64_t)(-ENOMEM);
             task_t *va_owner = task_current();
+            int anonymous = (flags & 0x20) != 0;
+            int reserve_only = (prot == 0);
+            int want_huge = (anonymous && mapping_kind == 0x02 &&
+                             !fixed && !fixed_noreplace &&
+                             !reserve_only && pages >= 17408);
             if (p && !fixed && !fixed_noreplace) {
                 if (!linux_va_range_free(va_owner, (uint64_t)p, pages))
                     p = NULL;
             }
             if (!p) {
-                uint64_t hole = linux_va_find_free(va_owner, pages,
-                                                   0x0000200000000000ULL);
+                uint64_t align = want_huge ? (2ULL * 1024 * 1024) : PAGE_SIZE;
+                uint64_t hole = linux_va_find_free_aligned(
+                    va_owner, pages, 0x0000200000000000ULL, align);
                 if (hole) p = (void *)hole;
             }
             if (!p) return (uint64_t)(-ENOMEM);
@@ -5354,7 +6210,6 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             }
             task_t *cur = task_current();
             if (!cur || !cur->mm) return (uint64_t)(-ESRCH);
-            int anonymous = (flags & 0x20) != 0;
             fd_entry_t *mapping_entry = NULL;
             uint64_t mapping_file_size = 0;
 
@@ -5368,7 +6223,6 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
              *
              * 这里对 prot==0 只登记 VMA、不碰物理页；真正提交发生在
              * mprotect（见 commit_and_protect_user_range）。 */
-            int reserve_only = (prot == 0);
             if (!anonymous) {
                 if (fd < 0 || fd >= POSIX_MAX_FDS || !cur->fd_table ||
                     !cur->fd_table->entries[fd].used) {
@@ -5434,8 +6288,8 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                     kfree(vma);
                     return (uint64_t)unmap_result;
                 }
-                for (size_t i = 0; i < pages; i++)
-                    vmm_release_page((uint64_t)p + i * PAGE_SIZE);
+                size_t freed = vmm_release_range((uint64_t)p, pages);
+                if (freed) task_mm_rss_sub(cur->mm, freed);
             }
 
             if (reserve_only) {
@@ -5445,7 +6299,19 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                 vma->backing_node =
                     (!anonymous && mapping_entry->type == FD_FILE)
                         ? mapping_entry->node : NULL;
+                vma->prot = 0;
                 vma->backing_offset = (uint64_t)off;
+                vma->start = (uint64_t)p;
+                vma->end = (uint64_t)p + pages * PAGE_SIZE;
+                vma->next = cur->mm->areas;
+                cur->mm->areas = vma;
+                return (uint64_t)p;
+            }
+
+            if (anonymous && mapping_kind == 0x02 && !fixed &&
+                !fixed_noreplace && pages >= 4) {
+                vma->backing_type = VM_BACKING_ANONYMOUS;
+                vma->prot = (uint32_t)prot;
                 vma->start = (uint64_t)p;
                 vma->end = (uint64_t)p + pages * PAGE_SIZE;
                 vma->next = cur->mm->areas;
@@ -5541,7 +6407,9 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                                       mapping_entry->node->size > 0 &&
                                       (((uint64_t)off % PAGE_SIZE) == 0));
                 int map_result = ro_file_direct ? 0
-                                                : vm_allocate_owned_pages((uint64_t)p, pages);
+                    : (want_huge && (((uint64_t)p & 0x1FFFFFULL) == 0))
+                        ? vm_allocate_owned_pages_huge((uint64_t)p, pages)
+                        : vm_allocate_owned_pages((uint64_t)p, pages);
                 if (map_result < 0) {
                     kfree(vma);
                     mmap_log_failure(fd, len, prot, flags, (uint64_t)off,
@@ -5574,8 +6442,8 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                             (uint64_t)off);
                     }
                     if (fill_result < 0) {
-                        for (size_t i = 0; i < pages; i++)
-                            vmm_release_page((uint64_t)p + i * PAGE_SIZE);
+                        size_t freed = vmm_release_range((uint64_t)p, pages);
+                        if (freed) task_mm_rss_sub(cur->mm, freed);
                         kfree(vma);
                         mmap_log_failure(fd, len, prot, flags, (uint64_t)off,
                                          mapping_file_size, (int)fill_result);
@@ -5590,15 +6458,15 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             int protect_result = protect_user_range(
                 (uint64_t)(uintptr_t)p, pages * PAGE_SIZE, prot);
             if (protect_result < 0) {
-                for (size_t i = 0; i < pages; i++)
-                    vmm_release_page((uint64_t)(uintptr_t)p +
-                                     i * PAGE_SIZE);
+                size_t freed = vmm_release_range((uint64_t)(uintptr_t)p, pages);
+                if (freed) task_mm_rss_sub(cur->mm, freed);
                 vm_area_drop_backing(vma);
                 kfree(vma);
                 return (uint64_t)protect_result;
             }
             vma->start = (uint64_t)p;
             vma->end   = (uint64_t)p + pages * PAGE_SIZE;
+            vma->prot  = (uint32_t)prot;
             vma->backing_offset = (uint64_t)off;
             vma->next  = cur->mm->areas;
             cur->mm->areas = vma;
@@ -5606,6 +6474,8 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
         }
 
         case HBOS_SYS_MUNMAP: {
+            task_mm_t *locked_mm __attribute__((cleanup(task_mm_unlock))) =
+                task_mm_lock_current();
             void *addr = (void *)f->a0;
             size_t len = (size_t)f->a1;
             if (!addr || len == 0 ||
@@ -5622,12 +6492,14 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             int result = vm_unmap_area_range(
                 cur->mm, (uint64_t)addr, (uint64_t)addr + span);
             if (result < 0) return (uint64_t)result;
-            for (size_t i = 0; i < pages; i++)
-                vmm_release_page((uint64_t)addr + i * PAGE_SIZE);
+            size_t freed = vmm_release_range((uint64_t)addr, pages);
+            if (freed) task_mm_rss_sub(cur->mm, freed);
             return 0;
         }
 
         case HBOS_SYS_MREMAP: {
+            task_mm_t *locked_mm __attribute__((cleanup(task_mm_unlock))) =
+                task_mm_lock_current();
             /* mremap(old_addr, old_size, new_size, flags, new_addr) */
             uint64_t old_addr = (uint64_t)f->a0;
             size_t old_size = (size_t)f->a1;
@@ -5660,13 +6532,15 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             if (!old_flags) old_flags = VMM_P | VMM_U | VMM_W;
             uint32_t mv_backing_type = vma->backing_type;
             uint32_t mv_backing_id = vma->backing_id;
+            uint32_t mv_prot = vma->prot;
             uint64_t mv_backing_offset = vma->backing_offset;
             vfs_node_t *mv_backing_node = vma->backing_node;
 
             if (new_pages <= old_pages) {
                 /* 收缩：释放尾部页 */
-                for (size_t i = new_pages; i < old_pages; i++)
-                    vmm_release_page(old_addr + i * PAGE_SIZE);
+                size_t freed = vmm_release_range(
+                    old_addr + new_pages * PAGE_SIZE, old_pages - new_pages);
+                if (freed) task_mm_rss_sub(cur->mm, freed);
                 vma->end = old_addr + new_pages * PAGE_SIZE;
                 return old_addr;
             }
@@ -5714,6 +6588,10 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             }
             /* 解除旧映射（会释放 vma 与旧页） */
             (void)vm_unmap_area_range(cur->mm, old_addr, old_end);
+            {
+                size_t freed = vmm_release_range(old_addr, old_pages);
+                if (freed) task_mm_rss_sub(cur->mm, freed);
+            }
             /* 新建 vma 记录移动后的区域 */
             vm_area_t *nv = (vm_area_t *)kmalloc(sizeof(*nv));
             if (!nv) return (uint64_t)(-ENOMEM);
@@ -5722,6 +6600,7 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             nv->end = dst + new_pages * PAGE_SIZE;
             nv->backing_type = mv_backing_type;
             nv->backing_id = mv_backing_id;
+            nv->prot = mv_prot;
             nv->backing_offset = mv_backing_offset;
             nv->backing_node = mv_backing_node;
             nv->next = cur->mm->areas;
@@ -5730,6 +6609,8 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
         }
 
         case HBOS_SYS_MPROTECT: {
+            task_mm_t *locked_mm __attribute__((cleanup(task_mm_unlock))) =
+                task_mm_lock_current();
             task_t *cur = task_current();
             return (uint64_t)commit_and_protect_user_range(
                 cur ? cur->mm : NULL, (uint64_t)f->a0, (size_t)f->a1,
@@ -5822,9 +6703,24 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             int domain = (int)f->a0;
             int type = (int)f->a1;
             int protocol = (int)f->a2;
+            if (domain == 10) {
+                static int ipv6_socket_dbg;
+                if (ipv6_socket_dbg++ < 8) {
+                    console_puts("[LOOPBACK] socket AF_INET6 type=");
+                    trace_put_udec((uint64_t)(uint32_t)type);
+                    console_puts(" tid=");
+                    trace_put_udec(task_get_id());
+                    console_puts(" cpu=");
+                    trace_put_udec((uint64_t)(uint32_t)smp_cpu_index());
+                    console_putchar('\n');
+                }
+            }
             if (domain == 1)
                 return finish_syscall(
                     linux_compat_unix_socket(type, protocol));
+            if (domain == 16) /* AF_NETLINK */
+                return finish_syscall(
+                    linux_compat_netlink_socket(type, protocol));
             if (domain != 2) return (uint64_t)(-EAFNOSUPPORT);
             task_t *cur = task_current();
             if (!cur || !cur->fd_table) return (uint64_t)(-ESRCH);
@@ -5833,7 +6729,7 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
              * write(1) 写进 socket。open()/compat_fd_alloc 都从 3 开始。 */
             int fd = -1;
             for (int i = 3; i < POSIX_MAX_FDS; i++) {
-                if (!cur->fd_table->entries[i].used) { fd = i; break; }
+                if (!__atomic_test_and_set(&cur->fd_table->entries[i].used, __ATOMIC_ACQUIRE)) { fd = i; break; }
             }
             if (fd < 0) return (uint64_t)(-EMFILE);
             cur->fd_table->entries[fd].used = true;
@@ -5842,7 +6738,13 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             /* SOCK_NONBLOCK(0x800)=O_NONBLOCK：非阻塞 connect 用 */
             cur->fd_table->entries[fd].flags = O_RDWR |
                 ((type & 0x800) ? O_NONBLOCK : 0);
-            cur->fd_table->entries[fd].type = FD_SOCKET;
+            if ((type & 15) == 2) {
+                int handle=net_udp_open();
+                if(handle<0) { __atomic_clear(&cur->fd_table->entries[fd].used,__ATOMIC_RELEASE); return (uint64_t)(int64_t)handle; }
+                cur->fd_table->entries[fd].type=FD_UDP;
+                cur->fd_table->entries[fd].compat_id=(uint32_t)handle;
+            } else if ((type & 15) == 1) cur->fd_table->entries[fd].type = FD_SOCKET;
+            else { __atomic_clear(&cur->fd_table->entries[fd].used,__ATOMIC_RELEASE); return (uint64_t)-ESOCKTNOSUPPORT; }
             cur->fd_table->entries[fd].local_port = 0;
             return (uint64_t)fd;
         }
@@ -5858,12 +6760,23 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             if (!cur || !cur->fd_table ||
                 !cur->fd_table->entries[sockfd].used)
                 return (uint64_t)(-EBADF);
+            if(cur->fd_table->entries[sockfd].type==FD_UDP) {
+                uint32_t ip;uint16_t port;int r=linux_udp_address(addr,addrlen,&ip,&port);
+                fd_entry_t *e=&cur->fd_table->entries[sockfd];
+                return (uint64_t)(int64_t)(r?r:net_udp_bind_address((int)e->compat_id,ip,port));
+            }
             if (cur->fd_table->entries[sockfd].type == FD_UNIX)
                 return finish_syscall(linux_compat_unix_bind(
                     sockfd, addr, addrlen));
             if (addrlen < 8) return (uint64_t)(-EINVAL);
             const uint8_t *addr_bytes = (const uint8_t *)addr;
             uint16_t port = ((uint16_t)addr_bytes[2] << 8) | addr_bytes[3];
+            if (addrlen >= 16 && addr_bytes[0] == 2 &&
+                ((addr_bytes[4] == 127 && addr_bytes[5] == 0 &&
+                  addr_bytes[6] == 0 && addr_bytes[7] == 1) ||
+                 (addr_bytes[4] == 0 && addr_bytes[5] == 0 &&
+                  addr_bytes[6] == 0 && addr_bytes[7] == 0)))
+                return finish_syscall(linux_compat_loopback_bind(sockfd, port));
             cur->fd_table->entries[sockfd].local_port = port;
             return 0;
         }
@@ -5899,20 +6812,31 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                     sockfd, (void *)f->a1, (uint32_t *)f->a2));
             net_tcp_conn_t *conn = (net_tcp_conn_t *)kmalloc(sizeof(net_tcp_conn_t));
             if (!conn) return (uint64_t)(-ENOMEM);
-            int ret = net_tcp_accept(cur->fd_table->entries[sockfd].local_port, conn, 3000);
+            uint32_t accept_timeout =
+                (cur->fd_table->entries[sockfd].flags & O_NONBLOCK) ? 0 : 3000;
+            int ret = net_tcp_accept(cur->fd_table->entries[sockfd].local_port,
+                                     conn, accept_timeout);
             if (ret < 0) {
                 kfree(conn);
                 return (uint64_t)(-EAGAIN);
             }
             int newfd = -1;
             for (int i = 0; i < POSIX_MAX_FDS; i++) {
-                if (!cur->fd_table->entries[i].used) { newfd = i; break; }
+                if (!__atomic_test_and_set(&cur->fd_table->entries[i].used, __ATOMIC_ACQUIRE)) { newfd = i; break; }
             }
-            if (newfd < 0) { kfree(conn); return (uint64_t)(-EMFILE); }
+            if (newfd < 0) {
+                net_tcp_close(conn);
+                kfree(conn);
+                return (uint64_t)(-EMFILE);
+            }
             cur->fd_table->entries[newfd].used  = true;
             cur->fd_table->entries[newfd].type  = FD_SOCKET;
             cur->fd_table->entries[newfd].node  = (vfs_node_t *)conn;
             cur->fd_table->entries[newfd].flags = 0;
+            if (f->a1 && f->a2) {
+                linux_ipv4_be_export((void *)f->a1, (uint32_t *)f->a2,
+                                     conn->peer, conn->dport);
+            }
             return (uint64_t)newfd;
         }
 
@@ -5927,16 +6851,45 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             if (!cur || !cur->fd_table ||
                 !cur->fd_table->entries[sockfd].used)
                 return (uint64_t)(-EBADF);
+            if (cur->fd_table->entries[sockfd].type == FD_UDP) {
+                uint32_t ip; uint16_t port;
+                int error = linux_udp_address(addr, addrlen, &ip, &port);
+                return (uint64_t)(int64_t)(error ? error :
+                    net_udp_connect((int)cur->fd_table->entries[sockfd].compat_id,
+                                    ip, port));
+            }
+            if (cur->fd_table->entries[sockfd].type == FD_NETLINK)
+                return finish_syscall(linux_compat_netlink_bind(
+                    sockfd, addr, addrlen));
             if (cur->fd_table->entries[sockfd].type == FD_UNIX)
                 return finish_syscall(linux_compat_unix_connect(
                     sockfd, addr, addrlen));
             if (addrlen < 8) return (uint64_t)(-EINVAL);
             const uint8_t *addr_bytes = (const uint8_t *)addr;
-            uint32_t ip = ((uint32_t)addr_bytes[4] << 24) |
-                          ((uint32_t)addr_bytes[5] << 16) |
-                          ((uint32_t)addr_bytes[6] << 8) |
-                          (uint32_t)addr_bytes[7];
+            uint32_t ip;
+            memcpy(&ip, addr_bytes + 4, sizeof(ip));
             uint16_t port = ((uint16_t)addr_bytes[2] << 8) | addr_bytes[3];
+            if (addr_bytes[0] == 2 && addrlen >= 8 &&
+                ((const uint8_t *)&ip)[0] == 127) {
+                console_puts("[LOOPBACK] connect-entry tid=");
+                trace_put_udec(task_get_id());
+                console_puts(" cpu=");
+                trace_put_udec((uint64_t)(uint32_t)smp_cpu_index());
+                console_puts(" fd=");
+                trace_put_udec((uint64_t)(uint32_t)sockfd);
+                console_puts(" ip=");
+                trace_put_udec(((uint32_t)addr_bytes[4] << 24) |
+                               ((uint32_t)addr_bytes[5] << 16) |
+                               ((uint32_t)addr_bytes[6] << 8) | addr_bytes[7]);
+                console_puts(" port=");
+                trace_put_udec(port);
+                console_putchar('\n');
+            }
+            if (addrlen >= 16 && addr_bytes[0] == 2 &&
+                addr_bytes[4] == 127 && addr_bytes[5] == 0 &&
+                addr_bytes[6] == 0 && addr_bytes[7] == 1)
+                return finish_syscall(
+                    linux_compat_loopback_connect(sockfd, port));
             net_tcp_conn_t *conn = (net_tcp_conn_t *)kmalloc(sizeof(net_tcp_conn_t));
             if (!conn) return (uint64_t)(-ENOMEM);
             /* 诊断：确认 Chromium 到底有没有发起 AF_INET connect、结果如何。
@@ -6000,6 +6953,12 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             if (!cur || !cur->fd_table ||
                 !cur->fd_table->entries[sockfd].used)
                 return (uint64_t)(-EBADF);
+            if (cur->fd_table->entries[sockfd].type == FD_NETLINK)
+                return (uint64_t)(int64_t)linux_compat_netlink_sendto(
+                    sockfd, buf, len, flags, NULL, 0);
+            if (cur->fd_table->entries[sockfd].type == FD_UDP)
+                return linux_udp_io(sockfd, (void *)buf, len, flags,
+                                    NULL, 0, 1);
             if (cur->fd_table->entries[sockfd].type == FD_UNIX)
                 return (uint64_t)linux_compat_unix_send(
                     sockfd, buf, len, flags);
@@ -6032,6 +6991,8 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             /* 非阻塞 connect 未完成时：先推进握手，仍进行则 EINPROGRESS */
             if (net_tcp_finish_connect(conn) == 1)
                 return (uint64_t)(-EINPROGRESS);
+            if (len && !linux_user_range_mapped((uint64_t)buf, len))
+                return (uint64_t)(-EFAULT);
             int ret = net_tcp_send(conn, (const uint8_t *)buf, (uint32_t)len);
             if (ret < 0) return (uint64_t)(-ECONNRESET);
             return (uint64_t)len;
@@ -6049,6 +7010,11 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             if (!cur || !cur->fd_table ||
                 !cur->fd_table->entries[sockfd].used)
                 return (uint64_t)(-EBADF);
+            if (cur->fd_table->entries[sockfd].type == FD_NETLINK)
+                return (uint64_t)(int64_t)linux_compat_netlink_recvfrom(
+                    sockfd, buf, len, flags, NULL, NULL);
+            if (cur->fd_table->entries[sockfd].type == FD_UDP)
+                return linux_udp_io(sockfd, buf, len, flags, NULL, 0, 0);
             if (cur->fd_table->entries[sockfd].type == FD_UNIX)
                 return (uint64_t)linux_compat_unix_recv(
                     sockfd, buf, len, flags);
@@ -6058,37 +7024,19 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             if (net_tcp_finish_connect(conn) == 1)
                 return (uint64_t)(-EINPROGRESS);
             uint32_t recv_len = 0;
-            int ret = net_tcp_recv(conn, (uint8_t *)buf, (uint32_t)len, &recv_len, 10);
-            {
-                /* 诊断：Chromium 走的就是这条（recvmsg → linux_message_io →
-                 * HBOS_SYS_RECV）。看它到底收到过多少字节。 */
-                static uint64_t total_rx_dbg;
-                static int dbg_n;
-                if (recv_len && dbg_n < 12) {
-                    dbg_n++;
-                    total_rx_dbg += recv_len;
-                    console_puts("[RECV] got=");
-                    { char b[12]; int i2=0; uint64_t v2=recv_len; char t2[12]; int j2=0;
-                      if(!v2) b[i2++]='0';
-                      else { while(v2){t2[j2++]=(char)('0'+v2%10);v2/=10;} while(j2) b[i2++]=t2[--j2]; }
-                      b[i2]=0; console_puts(b); }
-                    console_puts(" total=");
-                    { char b[20]; int i2=0; uint64_t v2=total_rx_dbg; char t2[20]; int j2=0;
-                      if(!v2) b[i2++]='0';
-                      else { while(v2){t2[j2++]=(char)('0'+v2%10);v2/=10;} while(j2) b[i2++]=t2[--j2]; }
-                      b[i2]=0; console_puts(b); }
-                    console_puts("\n");
-                }
+            int ret;
+            if (flags & 0x02) { /* MSG_PEEK: 不消费字节，防止破坏 Chromium TLS 流 */
+                ret = net_tcp_peek(conn, (uint8_t *)buf, (uint32_t)len, &recv_len);
+            } else {
+                uint32_t rounds = ((flags & 0x40) ||
+                    (cur->fd_table->entries[sockfd].flags & O_NONBLOCK)) ? 0 : 10; /* MSG_DONTWAIT / O_NONBLOCK */
+                ret = net_tcp_recv(conn, (uint8_t *)buf, (uint32_t)len, &recv_len, rounds);
             }
             if (ret < 0) return (uint64_t)(-ECONNRESET);
-            /* 没有数据时必须返回 -EAGAIN，不能返回 0。
-             *
-             * Linux 语义里 recv()/recvmsg() 返回 0 = 对端已优雅关闭。
-             * 这里返回 0 会让 Chromium 认为连接结束 —— 而它正是通过
-             * recvmsg(47) → linux_message_io → HBOS_SYS_RECV 这条路径读
-             * AF_INET socket 的（不走 read()，所以之前修 linux_socket_io_read
-             * 没覆盖到）。表现就是连接建得好好的、却报 ERR_CONNECTION_RESET。 */
-            if (recv_len == 0) return (uint64_t)(-EAGAIN);
+            if (recv_len == 0) {
+                if (!net_tcp_conn_open(conn)) return 0;
+                return (uint64_t)(-EAGAIN);
+            }
             return (uint64_t)recv_len;
         }
 
@@ -6528,8 +7476,17 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             if (nfds < 0) return (uint64_t)(-EINVAL);
             if (nfds > POSIX_MAX_FDS) nfds = POSIX_MAX_FDS;
 
-            linux_pollfd_t pfds[POSIX_MAX_FDS];
-            int16_t map[POSIX_MAX_FDS];
+            linux_pollfd_t *pfds = NULL;
+            int16_t *map = NULL;
+            if (nfds > 0) {
+                pfds = (linux_pollfd_t *)kmalloc((size_t)nfds * sizeof(linux_pollfd_t));
+                map = (int16_t *)kmalloc((size_t)nfds * sizeof(int16_t));
+                if (!pfds || !map) {
+                    if (pfds) kfree(pfds);
+                    if (map) kfree(map);
+                    return (uint64_t)(-ENOMEM);
+                }
+            }
             int n = 0;
             for (int fd = 0; fd < nfds; fd++) {
                 int16_t ev = 0;
@@ -6564,6 +7521,8 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                     }
                 }
             }
+            if (pfds) kfree(pfds);
+            if (map) kfree(map);
             return finish_syscall(ret);
         }
 
@@ -6597,7 +7556,7 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
         }
 
         case HBOS_SYS_SCHED_YIELD:
-            task_yield();
+            task_yield_if_runnable();
             return 0;
 
         case HBOS_SYS_GETRANDOM:
@@ -6605,11 +7564,54 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                 (void *)f->a0, (size_t)f->a1, (unsigned int)f->a2);
 
         case HBOS_SYS_FUTEX: {
-            int ret = linux_compat_futex6((uint32_t *)f->a0, (int)f->a1,
-                                          (uint32_t)f->a2,
-                                          (const void *)f->a3,
+            int operation = (int)f->a1;
+            const void *timeout = (const void *)f->a3;
+            linux_x86_timespec_t monotonic_deadline;
+            /* WAIT_BITSET uses an absolute deadline; translate realtime with
+             * the same clock source as clock_gettime, rather than comparing
+             * an epoch timestamp against PIT uptime. */
+            if ((operation & 127) == 9 && (operation & 256) && timeout) {
+                const linux_x86_timespec_t *requested = timeout;
+                if (requested->seconds < 0 || requested->nanoseconds < 0 ||
+                    requested->nanoseconds >= 1000000000LL)
+                    return (uint64_t)(int64_t)-EINVAL;
+                linux_x86_timespec_t realtime, monotonic;
+                linux_clock_now(0, &realtime);
+                linux_clock_now(1, &monotonic);
+                monotonic_deadline.seconds = requested->seconds -
+                    realtime.seconds + monotonic.seconds;
+                monotonic_deadline.nanoseconds = requested->nanoseconds -
+                    realtime.nanoseconds + monotonic.nanoseconds;
+                if (monotonic_deadline.nanoseconds < 0) {
+                    monotonic_deadline.nanoseconds += 1000000000LL;
+                    monotonic_deadline.seconds--;
+                } else if (monotonic_deadline.nanoseconds >= 1000000000LL) {
+                    monotonic_deadline.nanoseconds -= 1000000000LL;
+                    monotonic_deadline.seconds++;
+                }
+                if (monotonic_deadline.seconds < 0)
+                    monotonic_deadline.seconds = monotonic_deadline.nanoseconds = 0;
+                timeout = &monotonic_deadline;
+                operation &= ~256;
+            }
+            int ret = linux_compat_futex6((uint32_t *)f->a0, operation,
+                                          (uint32_t)f->a2, timeout,
                                           (uint32_t *)f->a4,
                                           (uint32_t)f->a5);
+            if (ret < 0 && errno != EAGAIN && errno != ETIMEDOUT &&
+                errno != EINTR) {
+                static int futex_err_logs;
+                if (futex_err_logs < 16) {
+                    futex_err_logs++;
+                    console_puts("[FUTEX-ERR] op=0x");
+                    trace_put_hex((uint64_t)(uint32_t)operation);
+                    console_puts(" addr=0x");
+                    trace_put_hex(f->a0);
+                    console_puts(" errno=");
+                    trace_put_udec((uint64_t)errno);
+                    console_putchar('\n');
+                }
+            }
             return finish_syscall(ret);
         }
 
@@ -6702,7 +7704,7 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
             /* Chromium 会查询这些选项来定尺寸；TCP_NODELAY 在 level 6 */
             switch ((int)f->a2) {
                 case 3: /* SO_TYPE */
-                    *(int *)f->a3 = 1;
+                    *(int *)f->a3 = cur->fd_table->entries[fd].type == FD_UDP ? 2 : 1;
                     break;
                 case 4: { /* SO_ERROR：非阻塞 connect 完成报告 */
                     net_tcp_conn_t *conn = (net_tcp_conn_t *)
@@ -6770,8 +7772,41 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                 fd >= POSIX_MAX_FDS ||
                 !cur->fd_table->entries[fd].used)
                 return (uint64_t)(-EBADF);
+            if (cur->fd_table->entries[fd].type == FD_UDP) {
+                uint32_t ip; uint16_t port;
+                int error = net_udp_name((int)cur->fd_table->entries[fd].compat_id,
+                    f->nr == HBOS_SYS_GETPEERNAME, &ip, &port);
+                if (!error) linux_udp_export((void *)f->a1,
+                                             (uint32_t *)f->a2, ip, port);
+                return (uint64_t)(int64_t)error;
+            }
+            if (cur->fd_table->entries[fd].type == FD_NETLINK) {
+                if (f->nr == HBOS_SYS_GETPEERNAME)
+                    return (uint64_t)(-ENOTCONN);
+                return finish_syscall(linux_compat_netlink_name(
+                    fd, (void *)f->a1, (uint32_t *)f->a2));
+            }
+            if (cur->fd_table->entries[fd].type == FD_SOCKET) {
+                net_tcp_conn_t *conn =
+                    (net_tcp_conn_t *)cur->fd_table->entries[fd].node;
+                if (f->nr == HBOS_SYS_GETPEERNAME) {
+                    if (!conn) return (uint64_t)(-ENOTCONN);
+                    linux_ipv4_be_export((void *)f->a1, (uint32_t *)f->a2,
+                                         conn->peer, conn->dport);
+                } else {
+                    uint16_t port = conn ? conn->sport
+                                         : cur->fd_table->entries[fd].local_port;
+                    linux_ipv4_be_export((void *)f->a1, (uint32_t *)f->a2,
+                                         net_primary_ip(), port);
+                }
+                return 0;
+            }
             if (cur->fd_table->entries[fd].type != FD_UNIX)
                 return (uint64_t)(-EOPNOTSUPP);
+            if (linux_compat_is_loopback_socket(fd))
+                return finish_syscall(linux_compat_loopback_name(
+                    fd, f->nr == HBOS_SYS_GETPEERNAME,
+                    (void *)f->a1, (uint32_t *)f->a2));
             int result = f->nr == HBOS_SYS_GETSOCKNAME ?
                 linux_compat_unix_getsockname(
                     fd, (void *)f->a1, (uint32_t *)f->a2) :
@@ -7153,12 +8188,24 @@ static void linux_trace_fd_error(uint64_t number,
     }
 }
 
+static void linux_trace_electron_loop(uint64_t number,
+                                      const hbos_syscall_frame_t *frame,
+                                      uint64_t result) {
+    (void)number;
+    (void)frame;
+    (void)result;
+}
+
 uint64_t linux_syscall_dispatch_frame(hbos_syscall_frame_t *linux_frame) {
     if (!linux_frame) return (uint64_t)(-EFAULT);
+    extern void smp_tlb_poll(void);
+    smp_tlb_poll();
     uint64_t number = linux_frame->nr;
     /* 关闭时这里只是两次加载 + 一次跳转，热路径不受影响。 */
     uint64_t prof_t0 = g_linux_prof_on ? linux_prof_tsc() : 0;
     uint64_t result = linux_dispatch_body(linux_frame);
+    smp_tlb_poll();
+    linux_trace_electron_loop(number, linux_frame, result);
     if (g_linux_prof_on) linux_prof_record(number, prof_t0);
     linux_trace_fd_error(number, linux_frame, (int64_t)result);
     linux_errno_trace_record(number, linux_frame->a0, linux_frame->a1,

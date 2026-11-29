@@ -208,7 +208,7 @@ typedef struct {
  * 空转），两个核心同时进 ring0 就会踩同一块栈。GDT_MAX_CPUS 必须和
  * smp.h 的 MAX_CPUS 保持一致（cpu.h 不便反过来 include smp.h，用
  * smp.c 里的 _Static_assert 兜底检查，而不是搞成互相 include）。 */
-#define GDT_MAX_CPUS 8
+#define GDT_MAX_CPUS 16
 #define GDT_TSS_LOW(cpu)  (5 + (cpu) * 2)   /**< 第 cpu 个核心的 TSS 描述符低 64 位 */
 #define GDT_TSS_HIGH(cpu) (6 + (cpu) * 2)   /**< 第 cpu 个核心的 TSS 描述符高 64 位 */
 #define GDT_ENTRIES  (5 + GDT_MAX_CPUS * 2) /**< GDT 条目总数 */
@@ -361,6 +361,8 @@ static inline void write_cr3(uint64_t v) {
  * 未在任务切换时保存/恢复 XMM 寄存器（src/core/task_switch.asm 没有
  * FXSAVE/XRSTOR）——目前唯一会用到 SSE 的程序只有 tcc，属于可接受的
  * 窄范围风险，而不是这里要解决的问题。 */
+extern uint32_t g_cpu_xsave_mask;
+
 static inline void fpu_enable(void) {
     uint64_t cr0, cr4;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
@@ -371,7 +373,28 @@ static inline void fpu_enable(void) {
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
     cr4 |= (1ULL << 9);    /* OSFXSR：允许 FXSAVE/FXRSTOR 和 SSE/SSE2 指令 */
     cr4 |= (1ULL << 10);   /* OSXMMEXCPT：未屏蔽的 SIMD 浮点异常走 #XM(19) 而非 #UD */
-    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4));
+
+    /* Probe XSAVE / AVX / AVX-512 support via CPUID(1) ECX[26] & CPUID(0xD,0) */
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid"
+                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                     : "a"(1), "c"(0));
+    if (ecx & (1U << 26)) {
+        cr4 |= (1ULL << 18); /* OSXSAVE */
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4));
+
+        uint32_t x_eax = 0, x_ebx = 0, x_ecx = 0, x_edx = 0;
+        __asm__ volatile("cpuid"
+                         : "=a"(x_eax), "=b"(x_ebx), "=c"(x_ecx), "=d"(x_edx)
+                         : "a"(0x0DU), "c"(0));
+        uint32_t mask = 0x3U; /* x87 + SSE */
+        if (x_eax & 0x4U) mask |= 0x4U; /* AVX (YMM) */
+        if ((x_eax & 0xE4U) == 0xE4U) mask |= 0xE0U; /* AVX-512 (opmask + ZMM) */
+        __asm__ volatile("xsetbv" : : "c"(0U), "a"(mask), "d"(0U));
+        g_cpu_xsave_mask = mask;
+    } else {
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4));
+    }
 }
 
 #define MSR_PAT 0x277

@@ -1,0 +1,5 @@
+#!/usr/bin/bash
+
+printf '%s\n' "$(uname -r)"
+/usr/bin/fastfetch
+exec /usr/bin/bash --noprofile --norc

@@ -1,0 +1,20 @@
+[General]
+count=2
+
+[1]
+Description=HBOS Konsole
+wmclass=konsole
+wmclassmatch=2
+position=24,120
+positionrule=3
+size=620,540
+sizerule=3
+
+[2]
+Description=HBOS Chromium
+wmclass=chromium
+wmclassmatch=2
+position=660,80
+positionrule=3
+size=1220,900
+sizerule=3

@@ -23,7 +23,8 @@ static int g_errno;
 static char g_posix_cwd[256] = "/";
 
 int *__errno_location(void) {
-    return &g_errno;
+    task_t *t = task_current();
+    return t ? &t->kernel_errno : &g_errno;
 }
 
 static int set_errno(int e) {
@@ -58,7 +59,7 @@ static int fd_alloc(vfs_node_t *node, int flags, const char *path) {
     fd_entry_t *fds = fd_table();
     if (!fds) return set_errno(EBADF);
     for (int fd = 3; fd < POSIX_MAX_FDS; fd++) {
-        if (fds[fd].used) continue;
+        if (__atomic_test_and_set(&fds[fd].used, __ATOMIC_ACQUIRE)) continue;
         fds[fd].used = true;
         fds[fd].node = node;
         fds[fd].flags = flags;
@@ -206,6 +207,7 @@ ssize_t write(int fd, const void *buf, size_t count) {
                     p->count++;
                     written++;
                 }
+                if (written) __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
                 return (ssize_t)written;
             }
             /* 同 read()：终端设备绕开 vfs_write 的全局锁。
@@ -223,7 +225,8 @@ ssize_t write(int fd, const void *buf, size_t count) {
             }
             uint32_t offset = (redir->flags & O_APPEND) ? redir->node->size : redir->offset;
             int written = vfs_write(redir->node, offset, buf, (uint32_t)count);
-            if (written < 0) return set_errno(ENOSPC);
+            if (written < 0)
+                return set_errno(written < -1 ? -written : ENOSPC);
             redir->offset = offset + (uint32_t)written;
             return (ssize_t)written;
         }
@@ -251,6 +254,7 @@ ssize_t write(int fd, const void *buf, size_t count) {
             p->count++;
             written++;
         }
+        if (written) __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
         return (ssize_t)written;
     }
 
@@ -271,7 +275,8 @@ ssize_t write(int fd, const void *buf, size_t count) {
 
     uint32_t offset = (ent->flags & O_APPEND) ? ent->node->size : ent->offset;
     int written = vfs_write(ent->node, offset, buf, (uint32_t)count);
-    if (written < 0) return set_errno(ENOSPC);
+    if (written < 0)
+        return set_errno(written < -1 ? -written : ENOSPC);
     ent->offset = offset + (uint32_t)written;
     return (ssize_t)count;
 }
@@ -297,6 +302,10 @@ ssize_t read(int fd, void *buf, size_t count) {
                     p->count--;
                     got++;
                     if (p->count == 0) break;
+                }
+                if (got) {
+                    __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+                    __atomic_fetch_add(&p->out_seq, 1, __ATOMIC_RELEASE);
                 }
                 return (ssize_t)got;
             }
@@ -341,6 +350,8 @@ ssize_t read(int fd, void *buf, size_t count) {
                 if (!posix_pipe_write_end_open(p)) break;
                 if (ent->flags & O_NONBLOCK)
                     return got ? (ssize_t)got : set_errno(EAGAIN);
+                if (task_has_pending_signal())
+                    return got ? (ssize_t)got : set_errno(EINTR);
                 task_yield();
                 continue;
             }
@@ -349,6 +360,10 @@ ssize_t read(int fd, void *buf, size_t count) {
             p->count--;
             got++;
             if (p->count == 0) break;
+        }
+        if (got) {
+            __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&p->out_seq, 1, __ATOMIC_RELEASE);
         }
         return (ssize_t)got;
     }
@@ -401,8 +416,12 @@ int close(int fd) {
         if (redir) {
             if (redir->type == FD_PIPE && redir->pipe) {
                 pipe_t *p = redir->pipe;
-                p->ref_count--;
-                if (p->ref_count <= 0) kfree(p);
+                if ((redir->flags & O_ACCMODE) != O_RDONLY) {
+                    if (__atomic_sub_fetch(&p->write_refs, 1, __ATOMIC_ACQ_REL) <= 0)
+                        __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+                }
+                if (__atomic_sub_fetch(&p->ref_count, 1, __ATOMIC_ACQ_REL) <= 0)
+                    kfree(p);
             }
             redir->used = false;
             redir->node = NULL;
@@ -416,8 +435,12 @@ int close(int fd) {
     if (ent) {
         if (ent->type == FD_PIPE && ent->pipe) {
             pipe_t *p = ent->pipe;
-            p->ref_count--;
-            if (p->ref_count <= 0) kfree(p);
+            if ((ent->flags & O_ACCMODE) != O_RDONLY) {
+                if (__atomic_sub_fetch(&p->write_refs, 1, __ATOMIC_ACQ_REL) <= 0)
+                    __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+            }
+            if (__atomic_sub_fetch(&p->ref_count, 1, __ATOMIC_ACQ_REL) <= 0)
+                kfree(p);
         }
         ent->used = false;
         ent->node = NULL;
@@ -511,7 +534,8 @@ int open(const char *path, int flags, ...) {
         access_error = vfs_check_access(node, 1, 1, 0);
     if (access_error) return set_errno(access_error);
 
-    if ((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY) {
+    if ((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY &&
+        node->type == VFS_NODE_FILE) {
         if (vfs_truncate(node, 0) < 0) return set_errno(EIO);
     }
 
@@ -940,18 +964,19 @@ int pipe(int pipefd[2]) {
 
     int r_fd = -1, w_fd = -1;
     for (int i = 3; i < POSIX_MAX_FDS; i++) {
-        if (!fds[i].used) { r_fd = i; break; }
+        if (!__atomic_test_and_set(&fds[i].used, __ATOMIC_ACQUIRE)) { r_fd = i; break; }
     }
     if (r_fd < 0) return set_errno(EMFILE);
     for (int i = r_fd + 1; i < POSIX_MAX_FDS; i++) {
-        if (!fds[i].used) { w_fd = i; break; }
+        if (!__atomic_test_and_set(&fds[i].used, __ATOMIC_ACQUIRE)) { w_fd = i; break; }
     }
-    if (w_fd < 0) return set_errno(EMFILE);
+    if (w_fd < 0) { __atomic_clear(&fds[r_fd].used, __ATOMIC_RELEASE); return set_errno(EMFILE); }
 
     pipe_t *p = (pipe_t *)kmalloc(sizeof(pipe_t));
-    if (!p) return set_errno(ENOMEM);
+    if (!p) { __atomic_clear(&fds[r_fd].used, __ATOMIC_RELEASE); __atomic_clear(&fds[w_fd].used, __ATOMIC_RELEASE); return set_errno(ENOMEM); }
     memset(p, 0, sizeof(pipe_t));
     p->ref_count = 2;
+    p->write_refs = 1;
 
     fds[r_fd].used = true;
     fds[r_fd].type = FD_PIPE;

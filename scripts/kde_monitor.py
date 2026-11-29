@@ -19,6 +19,8 @@ import html
 import os
 import socket
 import threading
+import shutil
+import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -30,6 +32,7 @@ LOG_TAIL = 220          # 网页显示最后多少行
 GRAB_INTERVAL = 0.4     # 抓帧间隔（秒）
 
 _state = {"log_path": None, "mon": None, "last_grab": 0.0, "err": ""}
+MONITOR_OVERRIDE = ""
 
 
 def _scan_tmp(pattern):
@@ -52,26 +55,62 @@ def _scan_tmp(pattern):
 
 
 def newest_serial():
-    """取最近被写过的 serial 日志（递归找）。"""
-    cands = [p for p in _scan_tmp(lambda f: f.endswith("serial.log"))]
+    """Prefer the serial file paired with the active QEMU process."""
+    run = active_qemu()
+    if run:
+        path = run.get("serial")
+        return path if path and os.path.isfile(path) else None
+    cands = _scan_tmp(lambda f: f.endswith("serial.log"))
     return cands[0] if cands else None
 
 
-def find_monitor_socket():
-    """取最近的 QEMU monitor socket（递归找），并过滤掉已失效的。
-
-    直接 connect 一次确认；连接失败的（残留 socket 文件）跳过。
-    """
-    for path in _scan_tmp(lambda f: f.endswith(".sock")):
+def active_qemu():
+    """Find the newest QEMU and pair its monitor and serial outputs."""
+    candidates = []
+    for cmdline_path in glob.glob("/proc/[0-9]*/cmdline"):
         try:
-            t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            t.settimeout(1.0)
-            t.connect(path)
-            t.close()
-            return path
-        except Exception:
+            with open(cmdline_path, "rb") as f:
+                args = [x.decode(errors="replace") for x in f.read().split(b"\0") if x]
+            if not args or "qemu-system" not in os.path.basename(args[0]):
+                continue
+            pid = int(cmdline_path.split("/")[2])
+            monitor = serial = ""
+            for i, arg in enumerate(args[:-1]):
+                if arg == "-monitor" and args[i + 1].startswith("unix:"):
+                    monitor = args[i + 1][5:].split(",", 1)[0]
+                elif arg == "-serial" and args[i + 1].startswith("file:"):
+                    serial = args[i + 1][5:]
+            if MONITOR_OVERRIDE:
+                monitor = MONITOR_OVERRIDE
+            if not serial and monitor:
+                candidate = os.path.join(os.path.dirname(os.path.abspath(monitor)), "serial.log")
+                if os.path.isfile(candidate):
+                    serial = candidate
+            with open(f"/proc/{pid}/stat", "r") as f:
+                stat = f.read()
+            fields = stat[stat.rfind(")") + 2:].split()
+            start_ticks = int(fields[19])
+            candidates.append((start_ticks, {"pid": pid, "monitor": monitor,
+                                             "serial": serial}))
+        except (OSError, ValueError, IndexError):
             continue
-    return None
+    return max(candidates, key=lambda item: item[0])[1] if candidates else None
+
+
+def find_monitor_socket():
+    """Use the active QEMU HMP socket, not a random stale socket or QMP."""
+    run = active_qemu()
+    path = run.get("monitor") if run else None
+    if not path:
+        return None
+    try:
+        t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        t.settimeout(1.0)
+        t.connect(path)
+        t.close()
+        return path
+    except OSError:
+        return None
 
 
 def _ppm_ready(path, timeout=3.0):
@@ -112,7 +151,12 @@ def _share_external_frame():
     QEMU 的 HMP unix socket 只接受一个客户端：验收脚本与面板同时连会互相踢掉，
     面板表现为 `抓帧: [Errno 11] Resource temporarily unavailable`。
     """
-    for cand in _scan_tmp(lambda f: f in ("cur.png", "frame.png")):
+    run = active_qemu()
+    if not run or not run.get("monitor"):
+        return False
+    run_dir = os.path.dirname(os.path.abspath(run["monitor"]))
+    for name in ("cur.png", "frame.png"):
+        cand = os.path.join(run_dir, name)
         try:
             if time.time() - os.path.getmtime(cand) > 90:
                 continue
@@ -137,6 +181,7 @@ def grab_loop():
     这里只在连接断开时重连。
     """
     sock = None
+    sock_path = None
     while True:
         try:
             if _another_consumer_active():
@@ -152,15 +197,24 @@ def grab_loop():
                 _state["err"] = ""
                 time.sleep(1.0)
                 continue
+            path = find_monitor_socket()
+            if not path:
+                _state["err"] = "当前 QEMU 没有可用 HMP monitor socket"
+                if sock:
+                    sock.close()
+                    sock = None
+                    sock_path = None
+                time.sleep(1)
+                continue
+            if sock is not None and sock_path != path:
+                sock.close()
+                sock = None
             if sock is None:
-                path = find_monitor_socket()
-                if not path:
-                    _state["err"] = "未找到 QEMU monitor socket"
-                    time.sleep(2)
-                    continue
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.settimeout(8)
                 sock.connect(path)
+                sock_path = path
+                _state["mon"] = path
                 time.sleep(0.2)
                 try:
                     sock.recv(65536)          # 吃掉欢迎横幅
@@ -181,9 +235,16 @@ def grab_loop():
             # 这里等文件大小连续两次相同（即写完了）再转。
             if _ppm_ready(SCREEN_PPM):
                 try:
-                    from PIL import Image
-                    tmp = SCREEN_PNG + ".tmp"
-                    Image.open(SCREEN_PPM).save(tmp, format="PNG")
+                    tmp = SCREEN_PNG + ".tmp.png"
+                    try:
+                        from PIL import Image
+                        Image.open(SCREEN_PPM).save(tmp, format="PNG")
+                    except ImportError:
+                        converter = shutil.which("magick") or shutil.which("convert")
+                        if not converter:
+                            raise RuntimeError("Pillow or ImageMagick is required for screenshots")
+                        subprocess.run([converter, SCREEN_PPM, tmp], check=True,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     os.replace(tmp, SCREEN_PNG)       # 原子替换，浏览器不会读到半个文件
                     _state["last_grab"] = time.time()
                     _state["err"] = ""
@@ -198,6 +259,7 @@ def grab_loop():
             except Exception:
                 pass
             sock = None
+            sock_path = None
             time.sleep(1.5)
 
 
@@ -512,7 +574,7 @@ PAGE = """<!doctype html>
   /* ---------------- 画面：高频轮询 ---------------- */
   var FAIL_LIMIT = 3;          // 连续 N 次读图失败才算断
   var img = $('img');
-  var scr = { fail:0, ok:false, qemu:false, hasPng:false, err:'', errHits:0, mode:'' };
+  var scr = { fail:0, ok:false, qemu:false, hasPng:false, fresh:false, err:'', errHits:0, mode:'' };
 
   img.addEventListener('load', function(){
     scr.fail = 0; scr.ok = true;
@@ -556,6 +618,9 @@ PAGE = """<!doctype html>
     } else if (scr.fail >= FAIL_LIMIT){
       applyOverlay('lost', '画面中断', '正在重连…',
                    '连续 ' + scr.fail + ' 次读取 /screen.png 失败');
+    } else if (scr.hasPng && !scr.fresh){
+      applyOverlay('waiting', '画面已过期', '正在获取当前 QEMU 新帧…',
+                   '过期截图不会标记为实时');
     } else if (!scr.hasPng && !scr.ok){
       applyOverlay('waiting', '等待画面', '已连接监控服务，正在获取首帧…', '');
     } else {
@@ -609,11 +674,13 @@ PAGE = """<!doctype html>
 
       scr.qemu = !!j.qemu;
       scr.hasPng = !!j.has_png;
+      scr.fresh = j.screen_age !== null && j.screen_age <= 2.5;
       scr.err = j.err || '';
       scr.errHits = scr.err ? scr.errHits + 1 : 0;
 
       $('qemu').className = 'pill ' + (j.qemu ? 'on' : 'off');
       $('qemu-txt').textContent = j.qemu ? 'QEMU 运行中' : 'QEMU 已停止';
+      $('qemu').title = j.qemu ? ('PID ' + j.qemu_pid + (j.monitor_path ? ' · ' + j.monitor_path : '')) : '';
       $('imgstat').textContent = j.img_mtime || '—';
       $('imgstat').title = j.img_mtime || '';
       $('logsz').textContent = (j.log_size || 0).toLocaleString('zh-CN') + ' B';
@@ -671,6 +738,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/state"):
             import json
+            run = active_qemu()
             lp = newest_serial()
             _state["log_path"] = lp
             lines = []
@@ -681,10 +749,13 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     lines = [f"读日志失败: {e}"]
             body = {
-                "qemu": any("qemu-system" in c for c in _procs()),
+                "qemu": run is not None,
                 "err": _state["err"],
                 "has_png": os.path.exists(SCREEN_PNG),
                 "png_mtime": int(os.path.getmtime(SCREEN_PNG)) if os.path.exists(SCREEN_PNG) else 0,
+                "screen_age": max(0.0, time.time() - os.path.getmtime(SCREEN_PNG)) if os.path.exists(SCREEN_PNG) else None,
+                "qemu_pid": run["pid"] if run else None,
+                "monitor_path": run["monitor"] if run else "",
                 "img_mtime": time.strftime(
                     "%H:%M:%S",
                     time.localtime(os.path.getmtime(os.path.join(ROOT, "build", "hbos-kde-chromium.img")))
@@ -735,10 +806,12 @@ def _procs():
 
 
 def main():
+    global MONITOR_OVERRIDE
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8770)
     ap.add_argument("--monitor-path", default="", help="指定 QEMU monitor socket，避免与其他消费者抢")
     args = ap.parse_args()
+    MONITOR_OVERRIDE = args.monitor_path
     os.makedirs(OUT, exist_ok=True)
     threading.Thread(target=grab_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)

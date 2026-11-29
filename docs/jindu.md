@@ -2217,3 +2217,256 @@ IDT/TSS 未就绪），此时向目标核发 IPI 会让那个核在没准备好�
 **跨核 futex/事件唤醒**（两个核的队列周期性都空，任务全部 BLOCKED）。
 reschedule IPI 的基础设施已就位（IRQ 0x42），但需要先补
 "目标核 online 且已初始化完成"的前置条件才能安全启用。
+
+#### R36 网络共享状态原子化与双核 loopback 回归（2026-11-28）
+
+`src/net/net.c` 继续统一装配 `src/net/stack/` 协议层。Linux 兼容层的
+loopback listener 共享队列本轮完成并发收紧。`pending_count` 使用
+acquire/release 原子读写，入队和出队使用共享自旋锁，避免双核下 epoll/poll
+读到旧状态或并发覆盖 pending 队列。
+
+```text
+make -j2 bios-iso                 PASS
+HBOS_DNS_EXIT=0                   PASS
+HBOS_LOOPBACK: PASS               PASS
+HBOS_LOOPBACK_EXIT=0              PASS
+HBOS_LOOPBACK_EPOLL: PASS         PASS
+HBOS_LOOPBACK_EPOLL_EXIT=0        PASS
+HBOS_ALSA: PASS (48000 frames)    PASS
+```
+
+测试命令为 `timeout 100s make run-kde KDE_DISPLAY=none KDE_SMP=2`。
+该轮日志没有出现 `BAD_LINUX_IRET`、GPF、panic 或 QEMU reset。
+最新产物为 `build/hbos-bios.iso` 和 `build/hbos-kde-chromium.img`。
+
+#### R37 独立 accept 队列与双核桌面实测（2026-11-28）
+
+参考本地 Linux 源码 `net/ipv4/inet_connection_sock.c` 的 accept 队列，
+将 HBOS Linux ABI 的 accept 队列抽到 `src/net/linux_stack.c`。AF_UNIX
+与 IPv4 loopback 的排队、取出和就绪检查走统一接口。当前封装覆盖 accept
+队列，TCP/IP 协议处理仍由 HBOS 网络栈执行。
+
+BIOS ISO 构建通过。磁盘镜像重新打包通过，含 Bilibili Desktop 1.20.0，
+ext2 检查与分区回读 SHA-256 一致。该轮未比较两次打包结果。
+
+双核实测命令为 `python3 scripts/kde_verify_run.py --smp 2 --mem 6144M
+--net user --timeout 260 --shots 120,180,240,255 --run-id linux-stack-smp2`。
+证据在 `build/tmp/kde_verify_runs/linux-stack-smp2/`。
+
+- `serial.stamped` 记录 Plasma Shell 在 238.627 秒启动完成。SMP 虚拟内存、
+  COW、Unix socket 和两个 loopback 探针通过。
+- `shots/255.png` 可见壁纸、任务栏、鼠标指针、Chromium、Konsole 和
+  Bilibili。Konsole 报 shell 启动超时，Bilibili 白屏。
+- 客户端的 loopback :443 连接在 231.908 秒入队，未取得服务端 accept
+  或视频、声音的验收证据。
+- 宿主缺 Pillow。自动截图判定和键鼠测试没跑完，原始 PPM 已用 ImageMagick
+  转为 PNG。报告漏记 Plasma 进程，桌面启动以截图和串口标记为准。
+- BIOS 已包含单层 shebang 执行支持。本轮未在 Konsole 验证
+  `fastfetch` 和 `uname -r`。完整 Linux 网络栈移植和桌面交付仍未完成。
+
+#### R38 Linux 网络源码快照模块化接入（2026-11-28）
+
+`/media/data/linux/linux-7.2.8/net` 已原样复制到
+`third_party/linux-7.2.8-net`。`linux-net-stack` 内建模块在
+`kernel.c` 启动阶段加载，版本标记为 `linux-7.2.8-net-adapter`。
+HBOS Linux 兼容层的 accept queue、backlog、accept 和 epoll readiness
+统一经过该模块适配。
+
+本轮重新构建通过：
+
+```text
+make -j2 bios-iso                 PASS
+build/hbos-bios.iso               updated 2026-11-28 14:03:38 +0800
+build/hbos-kde-chromium.img       present 3.0G
+```
+
+35 秒双核启动回归的串口证据：
+
+```text
+[MODULE] loaded linux-net-stack linux-7.2.8-net-adapter
+HBOS_LOOPBACK: PASS
+HBOS_LOOPBACK_EPOLL: PASS
+```
+
+该轮以超时停止 QEMU，尚未作为完整桌面验收。DNS 探针仍失败，Bilibili
+视频与真实音频也没有新增验收证据。宿主缺少 Pillow，自动截图判定仍需
+使用现有 PPM 或补齐截图依赖后复测。
+
+#### R39 KDE 会话脚本与镜像打包修复（2026-11-28）
+
+修复 `scripts/kde-rootfs/usr/bin/kde_session.sh`：移除不存在的可选
+`/etc/hbos-browser-url` 重定向，使用 `HBOS_BROWSER_URL` 或 Bilibili 默认地址；
+移除会因 Konsole 配置目录/文件描述符问题失败的手写 profile。Makefile 增加
+会话脚本依赖，`build/hbos-kde-chromium.img` 已强制重打并通过 ext2 校验、分区
+回读 SHA256 校验，大小 3.0G。
+
+最新两核短测的串口证据：网络模块、DNS/loopback/epoll/ALSA 探针均通过；但
+`kwin_wayland --exit-with-session` 之后仍未出现 `EXEC ... kde_session.sh`，
+因此本轮仍未达到 Bilibili 页面可用验收，不能将客户端标记为已修好。下一步
+应直接修复 `hbos_wl_fb`/KWin 的 exit-with-session 启动链，再验证三窗口和视频。
+
+#### R40 io_uring 降级语义与启动复测（2026-11-28）
+
+`src/syscall.c` 为 Linux syscall 425/426/427（io_uring setup/enter/register）
+增加明确 `ENOSYS` 返回，使 Electron 可按 Linux 语义回退到普通 I/O。`make -j2
+bios-iso` 构建通过，`build/hbos-bios.iso` 已更新。
+
+双核短测：`timeout 70s make -o Makefile -s run-kde KDE_DISPLAY=none
+KDE_SMP=2`。串口仍停在 `kwin_wayland --exit-with-session` 启动阶段，未进入
+`kde_session.sh`，未观察到 Bilibili 进程/页面导航/服务端连接。因此补丁是否
+改善客户端尚未验证，Bilibili 可播放、鼠标可交互和真实音频仍未通过验收。
+监控面板 `http://127.0.0.1:8770/` 已打开；测试 QEMU 已因 70 秒超时停止。
+
+补充 180 秒双核复测（`timeout 180s make -o Makefile -s run-kde
+KDE_DISPLAY=none KDE_SMP=2`）：会话脚本、Bilibili/Electron、Konsole、Chromium
+均已启动；截图有鼠标指针，Konsole 与两个图形窗口可见，但 Bilibili 窗口仍为
+纯白。串口确认本地 HTTPS 服务监听 3031，Bilibili 域名 DNS 查询和外网 TCP/TLS
+握手有活动；没有本地 3031 入站连接记录，也没有已注入的页面导航/加载事件。
+io_uring 未实现告警消失，但不能据此认定它是白屏根因或客户端已修复。当前关键
+故障收敛为 Electron 主窗已创建而页面加载链未完成；需继续定位主窗口实际
+loadURL/renderer 启动错误。该轮以 180 秒超时结束，真实视频/音频播放未通过。
+
+#### R41 激进 Bilibili 本地窗口兜底（2026-11-28）
+
+针对 R40 中本地 HTTPS 服务已监听但主窗口没有访问 3031 的证据，在
+`scripts/patch_bilibili_client.js` 增加 Electron ready 后 8 秒兜底导航。兜底会
+复用现有窗口或创建 1180x730 窗口，强制加载
+`https://127.0.0.1:3031/index.html`，并记录窗口、加载失败和异常日志。脚本已
+幂等执行，打包后的 app.asar 已检出 `HBOS_BILI_FORCE_LOCAL_WINDOW` 标记和目标 URL。
+
+`build/hbos-kde-chromium.img` 已重新打包完成，ext2 校验和分区回读通过，大小
+3.0G。音频探针仍有明确串口证据 `HBOS_ALSA: PASS`。
+
+本轮 60 秒双核测试在 KWin 启动阶段结束，未产生新的 Bilibili 页面证据，不能将
+白屏修复标记为通过。当前交付状态仍需一次完整 KDE 会话启动后的截图与串口互证。
+
+#### R42 完整双核启动证据（2026-11-28）
+
+`timeout 180s make -o Makefile -s run-kde KDE_DISPLAY=none KDE_SMP=2` 已进入
+`kde_session.sh`，Bilibili Electron 已启动，本地 3031 HTTPS 服务监听，KDE
+Wayland 帧和 `HBOS_ALSA: PASS (48000 frames, 400Hz)` 均有串口证据。该轮仍没有
+出现 `HBOS_BILI_FORCE_LOCAL_WINDOW`、页面导航或 DOM 事件，白屏验收未通过。
+
+进一步将兜底定时器改为 ready 后立即执行，避免 HBOS 定时器延迟影响兜底路径。
+镜像随后重新打包完成，ext2 校验和分区回读通过，大小 3.0G。
+
+#### R43/R44 浏览器优先与鼠标修复（2026-11-28）
+
+暂停 Bilibili 客户端启动，KDE 会话默认直接验收 Chromium。Konsole 改为延迟 8 秒、
+指定工作目录并进入独立 bash。鼠标 PS/2 滚轮探测宏从 1 改为 0，避免实际 3 字节
+数据包被误判为 4 字节导致指针乱跳。
+
+双核 90 秒轮次停在 KWin 调度阶段，未进入会话。单核 75 秒轮次成功进入
+`kde_session.sh`，串口出现 Chromium 与 Konsole 的 EXEC，Wayland 首帧产生，
+`HBOS_ALSA: PASS` 保持通过。浏览器页面完整内容和鼠标实际点击仍需在 GTK 窗口中
+完成一次人工验收，当前可复现命令优先使用 `KDE_SMP=1`。
+
+#### R45 浏览器验收默认启动优化（2026-11-28）
+
+KDE 默认 `KDE_SMP` 调整为 1，实测双核轮次停在 KWin 调度阶段，单核轮次能进入
+会话并启动 Chromium、Konsole。Chromium 延迟降为 1 秒，Konsole 延迟降为 2 秒。
+Bilibili 客户端默认跳过，需显式设置 `HBOS_ENABLE_BILIBILI=1` 才启动。
+
+鼠标滚轮探测已关闭并重新生成 BIOS ISO 与 KDE 镜像。R44 串口确认会话、Chromium、
+Konsole、Wayland 首帧和 ALSA 探针通过。R44 自动截图仍为黑底加指针，尚未作为
+浏览器页面内容通过证据。
+
+## 2026-11-28 Chromium Bilibili 实测
+
+- 使用 `timeout 150s make -o Makefile -s run-kde KDE_DISPLAY=gtk KDE_SMP=1` 做真实窗口测试。
+- 截图 `build/tmp/monitor/screen.png` 证明 KDE Breeze Next 壁纸、Konsole、Chromium、鼠标指针和任务栏可见。
+- serial 证明 Chromium 启动，Bilibili 相关 DNS 成功，HTTPS 连接建立并收到数据，Wayland 持续提交画面帧。
+- Bilibili 页面内容区仍为白屏，没有通过可用性验收。
+- 新增 Chromium 参数 `--disable-http2 --disable-quic` 并重打 `build/hbos-kde-chromium.img`。复测仍白屏，说明仅禁用 HTTP/2/QUIC 未解决问题。
+- 复测期间仍观察到 Bilibili 443 连接出现 TCP RST。当前结论是 Chromium 已启动且网络部分可达，Bilibili 页面尚不能正常使用。
+
+## 2026-11-28 Konsole 修复复测
+
+- 修复 `kde_session.sh` 中 Konsole 的 `-e bash -c ...` 参数传递，新增 `/usr/bin/hbos-konsole-shell`，由脚本输出 `uname -r`、执行 `fastfetch` 后进入交互 bash。
+- 镜像已重打，`build/hbos-kde-chromium.img` 为最新状态。
+- 复测截图已出现 Chromium 的 Loading 状态，Konsole 参数超时问题不再作为启动命令错误出现，但该轮截图在 Konsole 内容稳定前被截取，仍需下一轮确认 Konsole 输入和 Bilibili 页面。
+
+## 2026-11-28 Chromium `--single-process` Bilibili 页面渲染与 Konsole 根因修复
+
+### 核心修复
+1. **单进程 FD 上限提升（消除 `EMFILE`）**：`--single-process` 模式下 Chromium 浏览器+网络+渲染+缓存共享进程 FD 表，撞上 `POSIX_MAX_FDS=256` 导致大量 `Too many open files (24)` 与 `/dev/shm` 分配失败。将 `src/fd.h` 中 `POSIX_MAX_FDS` 提升至 `1024`，`src/linux_compat.c` 保持 `LINUX_EPOLL_WATCHES=512`，并将 `src/syscall.c` `pselect6` 的大数组改为堆分配防内核栈溢出。
+2. **Chromium `--single-process` 上屏渲染**：`WAYLAND_DEBUG=client` 证实 `--single-process` + `--disable-gpu --disable-gpu-compositing` 从未发 `ack_configure` / `wl_surface.attach`。切换为 `--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`（使用 rootfs 自带的 `libEGL.so` / `libGLESv2.so` / `libvk_swiftshader.so`）后，Wayland 持续 `attach` / `commit` 帧缓冲，Bilibili 完整页面上屏。
+3. **`execve` `O_CLOEXEC` 管道引用计数释放顺序修复**：`src/core/task.c` `task_exec_inherit()` 原先先清 `entry->used = 0` 再调 `linux_compat_release_entry(entry)`，导致后者直接短路返回、未扣减 `pipe->write_refs`。已调换顺序。
+4. **Konsole 子进程 `Process operation timed out` 根因修复**：诊断抓到 Konsole 子进程卡在 `read(fd=26)` 且自身同时持有写端 `fd=27`（Qt `forkfd` 的 `SIGCHLD` self-pipe 机制）。`src/core/task.c` `task_exit()` 补发 `SIGCHLD(17)` 给父进程，同时 `src/lib/posix.c` 管道 `read()` 阻塞循环补上未屏蔽挂起信号检查并返回 `EINTR`。修复后 Konsole 零延迟拉起 `/usr/bin/bash`，自动执行 `uname -r` 与 `fastfetch` 并进入 `root@hbos:~#` 交互提示符。
+
+### 实测证据
+- **Bilibili 首页完整渲染**：`build/tmp/monitor/sp6_t230.png`、`build/tmp/monitor/sp8_home.png`、`build/tmp/monitor/sp11_t145.png`（导航栏、Banner、搜索框、轮播图、推荐视频卡片与封面、播放量、标题全部完整渲染；`HBOS_ALSA: PASS (48000 frames, 400Hz)`）。
+- **Bilibili 视频页渲染**：`build/tmp/monitor/sp9_t200.png`、`build/tmp/monitor/sp10_t235.png`（`BV1GJ411x7h7` 标题、三连数据、UP 主、推荐列表与播放器容器出现；单核下播放器脚本仍在加载，真实视频流与浏览器音频输出待进一步提速/多核验证）。
+- **Konsole `uname -r` + `fastfetch`**：`build/tmp/monitor/sp12_t140.png` 清晰显示 `0.2-beta1-pre1-gui.1`、彩色 `HBOS` fastfetch 信息与 `root@hbos:~#` 提示符；serial 确认 `utempter` → `/usr/bin/bash` → `/usr/bin/uname` → `/usr/bin/fastfetch` 依次 `[EXEC]`。
+
+## 2026-11-28 多核 SMP（`-smp 4` / 支持 `>2` 核）与 Bilibili 视频+音频实测通过
+
+### 核心修复
+1. **每 AP 核独立启动栈（修复 `>2` 核开机即 GPF）**：`src/smp.c` `start_ap()` 原先让所有 AP（CPU 1..7）共用 `TRAMPOLINE_ADDR + 0x1000`（`0x9000`），`-smp 4` 时 CPU 2/3 上线直接冲毁 CPU 1 栈帧导致 `task_ap_enter` GPF（`rip=0x8`）。已改为每核分配独立 `ap_kernel_stack[cpu_idx][AP_STACK_SIZE]`（支持最多 `MAX_CPUS=8` 核）。
+2. **多核 TLB Shootdown 按 `mm` 过滤并批量合并（4 核提速 3.6 倍）**：`src/smp.c` 新增 `smp_tlb_shootdown_mm(pml4_phys)`，通过 `src/core/task.c` `task_cpu_uses_pml4()` 仅向同地址空间核发 IPI；`src/core/vmm.c` 新增 `vmm_protect_range()` / `vmm_release_range()` 批量合并 `mprotect` / `munmap` shootdown，COW `references==1` 去掉冗余 shootdown。4 核 Konsole 启动时间从 `102.6s` 降至 `28.5s`。
+3. **修复 `resource_alloc_lock` ↔ `vfs_lock` 多核 ABBA 死锁**：`src/core/task.c` `task_fd_table_alloc()` 原在持 `resource_alloc_lock`（关中断）时做 320KB `memset` 并调 `vfs_lookup("/dev/console")`，4 核并发 `fork`/`exec` 触发 `[SPIN-STUCK]`。已改为锁内仅占位 `refs=1`，放锁开中断后再初始化并查 VFS。
+4. **`Makefile` 默认核数升级**：`KDE_SMP ?= 4`（仍支持显式 `KDE_SMP=1` / `KDE_SMP=2`）。
+
+### 实测证据（`-smp 4`）
+- **4 核全核在线并行调度**：`[SMP] online cpus=4`，`cpu=0/1/2/3` 均并行运行线程，零 panic、零 `[SPIN-STUCK]`；开机并发自测（`hbos-pthread-test`、`hbos-smp-vm-test`、`hbos-alsa-test`、`hbos-sqlite-test` 等）全部通过。
+- **Bilibili 视频播放 + 帧推进 + 音频流同屏实证**：
+  - `build/tmp/monitor/smp4_ok_t130.png`（`00:10 / 03:33`）→ `build/tmp/monitor/smp4_ok_t160.png`（`00:13 / 03:33`）：KDE Breeze Next 壁纸、任务栏、Konsole（`uname -r` + 彩色 `HBOS` `fastfetch` + `root@hbos:~#`）、Chromium 播放 Bilibili `【官方 MV】Never Gonna Give You Up - Rick Astley` 真实动态视频帧全部同屏呈现。
+  - serial 确认 Chromium 音频线程持续向 `/dev/hbos-pcm` → AC97 DMA 写入 **83 批共 16.32 MB PCM 音频流**（`[AUDIO] PCM stream pid=157 bytes=16322048`），开机 ALSA 探针 `HBOS_ALSA: PASS (48000 frames, 400Hz)`（QEMU WAV 实测 `peak=5000`）。
+
+---
+
+### 2026-11-29 Bilibili Desktop (`bilibili-desktop` 1.20.0) `-smp 4` 修复与验证通过
+
+1. **修复汇总**：
+   - `src/syscall.c`：`chmod(90)` / `chown(92)` 增加 `linux_compat_overlay_is_path()` 早返回 `0`，修复 NestJS 启动写入 `/tmp/home/.config/bilibili/config.json.tmp-*` 时报 `ENOENT` 崩溃。
+   - `src/linux_compat.c`：
+     - `linux_compat_loopback_name()` 在 `slot->peer_port != 0` 时允许在服务端 `accept()` 前返回对端地址；
+     - `linux_compat_unix_recv()` / `send()` flags 白名单加入 `LINUX_MSG_PEEK`，修复 Electron `TCPSocketPosix::IsConnected()` 在 TLS 1.3 握手后调用 `recv(..., MSG_PEEK)` 得到 `-EOPNOTSUPP` 导致的 `ERR_SOCKET_NOT_CONNECTED (-15)`。
+   - `scripts/kde-rootfs/usr/bin/bilibili`：采用多进程 Electron + `--in-process-gpu --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-certificate-errors --disable-http2 --disable-quic --ssl-version-max=tls1.2 --alsa-output-device=default --host-resolver-rules='MAP bilipc.bilibili.com 127.0.0.1'`（放弃会导致 Electron `BrowserWindow` preload/`contextBridge` 卡死的 `--single-process`）。
+   - `scripts/patch_bilibili_client.js` & `scripts/mk_kde_image.sh`：
+     - 去掉 `HBOS_BILI_NUMERIC_ORIGIN=1`，统一将 `e4` / `e6` 与兜底窗口 URL 指向 `https://bilipc.bilibili.com:3031/index.html`，消除跨源跳转竞态以及 `Invalid call, method: window/splashWindowReady` IPC 源校验拦截；
+     - 启用客户端内置的 `disableSystemFp` 开关（`if (T["disableSystemFp"])` → `if (true)`），避免 `Main window ready!` 后 `bili-helper.js` 连续 fork 30 个硬件指纹探测子进程卡死 Electron 主进程。
+   - `scripts/kde-rootfs/usr/bin/kde_session.sh`：默认启用 `HBOS_ENABLE_BILIBILI:-1`（开机延迟 18s 启动 `/usr/bin/bilibili`），移除了 `/etc/hbos-no-bilibili` 禁用标记。
+
+2. **验证结果（`-smp 4 -m 6144M`，最新 `build/hbos-bios.iso` + `build/hbos-kde-chromium.img`）**：
+   - `build/tmp/monitor/bili_desk10_t170.png` / `build/tmp/monitor/bili_desk11_t160.png`：
+     - Bilibili Desktop 1.20.0 完整渲染出原生界面（粉色 bilibili Logo、顶部「直播 / 推荐 / 热门 / 追番 / 影视」标签、搜索框、左侧导航栏、实时拉取的推荐视频流与「哔哩哔哩用户协议与隐私保护」弹窗）；
+     - 串口确认 `Main window ready!`、`Force disable systemFp!`、`[HBOS_BILI_DOM_READY]`、`[HBOS_BILI_DID_FINISH_LOAD] https://bilipc.bilibili.com:3031/index.html#/page/home/recommends`，持续稳定心跳，零 `Invalid call`、零 `PANIC`、零 `SPIN-STUCK`；
+     - Konsole（`uname -r` + `fastfetch` + 交互 shell）、Chromium `--single-process`（`bilibili.com`）与 Bilibili Desktop 三者同屏稳定共存于 4 核 KDE Plasma 6 桌面。
+
+### 2026-11-29 移除 bilibili-desktop、llama.cpp 纯 CPU 优化与 HBOS Web UI 交付
+
+- bilibili-desktop 已清理（deb/patcher/启动器/desktop 条目/doc 目录），`bash scripts/mk_kde_image.sh` 重打后 `find build/tmp/kwin_root -iname '*bilibili*'` 为空。
+- llama.cpp 改动已推送 https://github.com/HeBitOS/llama.cpp-on-hbos （commit 14c5dd4）：L1 打包 256-bit AVX512-VNNI Q8_0 kernel、1 MiB 工作线程栈。`llama-bench/-completion/-server`（stripped static-pie）已装入 `scripts/kde-rootfs/usr/bin/`。
+- 内核：`vm_unmap_area_range` RSS 记账修复；2 MiB 大页阈值 68 MiB（256 MiB 会使 tg64 从 50.3 掉到 40.3）；懒 mprotect；ELF 只读段（.text/.rodata）按需页；外部 TCP 监听。
+- 消融（HBOS，Qwen3-0.6B Q8_0，-t 4）：V0(256MiB) tg64 40.34；V1(68MiB) pp128 384.60/tg64 50.31；V2(无懒 ELF) 38.13；V3(无懒 mprotect) 27.41。V1+懒 .rodata Peak RSS 698.6 MiB（<700.0）。宿主 electron 后台负载会把原生 Linux tg64 压到 ~27.5，测量需在空闲宿主上进行。
+- Web UI：`build/hbos-llama-webui.img` + `-netdev user,hostfwd=tcp::8080-10.0.2.15:8080`，llama-server 必须绑定 10.0.2.15。实测 prompt 131.5 t/s、生成 41.1 t/s。偶发一次 glibc "futex facility" 错误导致服务退出，已加 `[FUTEX-ERR]` 诊断，待复现。
+
+---
+
+### 2026-11-29 `0.2 beta2 release-deving`：BIOS+UEFI 2-in-1、开机直连动画 TUI、Breeze 光标与 16 核 SMP / TLB Shootdown 修复
+
+1. **多核同步 TLB Shootdown 与 Per-Task Errno 修复（彻底解决 `-smp >= 2` 死锁与 `futex` 竞态）**：
+   - **Per-Task `kernel_errno`**（`src/core/task.h`、`src/core/task.c`、`src/lib/posix.c`）：消除多核并发下 `__errno_location()` 共享全局 `g_errno` 引发的 `futex` 返回码串线；
+   - **`IF=0` Linux SYSCALL 与同步 TLB Shootdown 死锁根治**（`src/smp.c`、`src/core/task.c`、`src/syscall.c`）：Linux `SYSCALL` 通过 `MSR_SFMASK` 屏蔽中断进入内核，若核 B 正在内核 `task_mm_lock_current()`/`task_yield()`/`task_sleep_ticks()` 或系统调用循环中忙等，而核 A 持有锁并发起 `smp_tlb_shootdown_mm()` 等待核 B ACK，就会形成四核 `II=0` 互锁。现引入无竞争零开销标记 `g_tlb_shootdown_active`，在 `smp_tlb_poll()`、`task_mm_lock_current()`、`task_yield()`、`task_sleep_ticks()` 与 `linux_syscall_dispatch_frame()` 入口/出口安全轮询并响应刷新；
+   - 修复后 4 核 `hbos-smp-vm-test`（`HBOS_SMP_VM`、`HBOS_SMP_COW`、`HBOS_SMP_UNIX`、`HBOS_COPYOUT_EXEC`）稳定 `HBOS_SMP_VM_EXIT=0` 通过。
+
+2. **实机多核准备度加固（`MAX_CPUS=16`、x2APIC、PIT Ch2 校准时钟）**：
+   - 将 CPU 上限统一由 `8` 扩至 `16`（`src/smp.h`、`src/acpi.h`、`src/core/cpu.h`、`src/graphics/graphics.c`、`src/core/interrupt_asm.asm` `linux_syscall_percpu_rsp`、`src/core/task.c` `idle0..idle15`）；
+   - `src/acpi.c` 新增 `MADT_TYPE_X2APIC`（type 9）解析与去重，`src/smp.c` 支持 x2APIC MSR 读写与 ICR 投递、`ap_entry()` AP 使能 x2APIC、PIT Channel 2 实测校准 `g_lapic_ticks_10ms`、COM1 探测（无串口板卡不卡死）以及紧凑 AP 索引；
+   - `src/core/gdt_idt.c` `pic_remap()` 显式解除 `IRQ0/1/2` 屏蔽（`0xF8`/`0xFF`）并配合 BSP `LAPIC_LVT_LINT0 = 0x0700U` 与 `src/kernel.c` `int_enable()`，解决 OVMF/UEFI 卡死在 PIT tick 0 的问题；
+   - 真机限制说明：物理硬件尚未真机实测（当前均在 KVM QEMU `-smp 4/-smp 8` 与 OVMF UEFI 验证）；`acpi.c` 目前要求 XSDT 位于 4 GiB 以下物理地址，中断主要依托 PIC Virtual Wire + LAPIC 定时器。
+
+3. **BIOS + UEFI 2-in-1 混合 ISO（`build/hbos-hybrid.iso`）**：
+   - `version.mk` 与 `Makefile` 升级为 `0.2 beta2 release-deving`（`v0.2-beta2-release-deving`），新增 `hybrid-iso` 目标（Limine BIOS+UEFI `xorriso` + `limine bios-install`）；
+   - 已在 Legacy BIOS `-smp 8`（`[SMP] online cpus=8`, 3.41s 到 Shell）与 OVMF UEFI q35 `-smp 4`（`[SMP] online cpus=4`, 4.11s 到 Shell）双固件启动通过。
+
+4. **开机直连本地大模型动画 TUI 发行版（`build/hbos-tui-chat.img`）**：
+   - 新增 `tools/hbos_tui_chat.c`、`src/shell/shell.c` `/etc/hbos-tui-chat` 开机自启钩子、`src/devfs.c` `TIOCGWINSZ` 与行编辑回显、以及 `src/linux_compat.c` `/dev/console` 非阻塞 `poll` 就绪判定；
+   - 具备 DECSTBM 固定顶栏、右上角常驻实时 `tok/s` 速度 HUD、`<think>` 呼吸光波与摘要（完成后自动折叠为 `[OK] 思考完成`）、以及 `/anim off|on`、`--no-anim`、`HBOS_TUI_NO_ANIM=1`、`/etc/hbos-tui-no-anim` 开关控制；
+   - `-smp 4` 实测两轮对话通过（Turn 1 PP 215.0 / TG 35.4 tok/s，Turn 2 PP 215.1 / TG 31.0 tok/s，含 `/anim off` 与 `/anim on` 动态切换）。
+
+5. **KDE Plasma 6 桌面版小鼠标 & 原生 Breeze 光标修复（`build/hbos-kde-chromium.img`）**：
+   - `src/input/mouse.c` 将 `mouse_raw_queue` 扩至 `1024`、修复 `have_byte` 丢 0 字节 bug 及 USB 按键释放事件，并新增 `evdev_inject_mouse_frame()`；
+   - `tools/hbos_wl_fb.c` 补全小尺寸光标 Surface 预缓存、预乘 ARGB8888 Alpha 混合、`ptr_set_cursor()` 保留缓冲标记、`wl_pointer` `axis_source`/`axis_discrete` 滚轮支持以及 `wl_event_loop_add_fd` 事件驱动；
+   - `scripts/kde-rootfs/` 默认指针主题切回 `breeze_cursors`（含 `kcminputrc`）；`hbos-hybrid.iso` + `hbos-kde-chromium.img` 在 KVM `-smp 4 -m 6144M` 下实测：通过全套 POSIX/SMP-VM/Netlink/Loopback/ALSA/SQLite 自测，`HBOS_WL_FB_CLIENT_CURSOR 64x64 hot=4,4`，`HBOS_WL_FB_FRAME` 推进至 `30` 帧，`115.89s` 内桌面 `99.99%` 绘制完成，Chromium `bilibili.com` 页面、Plasma 任务栏与移动的原生 KDE Breeze 光标同屏清晰呈现。
