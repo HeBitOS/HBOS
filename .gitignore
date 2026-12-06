@@ -47,3 +47,19 @@ tests/host/vectors/
 # 编辑器编译数据库：由 `make compile-db` 生成，含绝对路径，不进版本库。
 # 新克隆下来先跑一次 `make compile-db` 才有跳转。
 /compile_commands.json
+
+# ---- KDE rootfs 里的构建产物与运行期缓存（不是源码，别进库）----
+# 由 scripts/mk_kde_image.sh 现场编译/拷入的 ELF：
+/scripts/kde-rootfs/usr/bin/hpt
+/scripts/kde-rootfs/usr/bin/hbos_wl_fb
+/scripts/kde-rootfs/usr/bin/hbos-virgl-probe
+# 第三方预编译的 llama.cpp 二进制（各 ~15-23 MB，不入库）：
+/scripts/kde-rootfs/usr/bin/llama-*
+# Plasma 运行期缓存（qmlcache / ksycoca / kcache，共 ~17 MB）：
+/scripts/kde-rootfs/var/
+# 早期空包（45 B 的占位 tar.gz）
+/hbos-kde-chromium.tar.gz
+
+# Linux 内核网络栈参考源码（37 MB / 1907 个文件，仅作阅读参考，构建不依赖）。
+# 需要时自行下载：https://cdn.kernel.org/pub/linux/kernel/v7.x/
+/third_party/linux-7.2.8-net/
