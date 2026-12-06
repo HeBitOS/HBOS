@@ -1,6 +1,6 @@
 /**
  * @file    gui_state.h
- * @brief   导出 30 个接口（1 类型 / 29 宏 / 0 函数）
+ * @brief   导出 31 个接口（1 类型 / 30 宏 / 0 函数）
  *
  * @layer   gui
  * @owner   src/gui/
@@ -28,6 +28,7 @@
  *         GUI_APP_HEXVIEW    常量 / 特性宏
  *         GUI_APP_UIGALLERY  常量 / 特性宏
  *         GUI_APP_HPT        常量 / 特性宏
+ *         GUI_APP_INSTALLER  HBOS Archinstall 图形安装器
  *         NOTE_EDIT_CAP      常量 / 特性宏
  *         BROWSER_URL_CAP    常量 / 特性宏
  *         BROWSER_PAGE_CAP   BROWSER页
@@ -66,6 +67,7 @@
 #define GUI_APP_HEXVIEW 13
 #define GUI_APP_UIGALLERY 14
 #define GUI_APP_HPT 15
+#define GUI_APP_INSTALLER 16
 
 #define NOTE_EDIT_CAP 512
 #define BROWSER_URL_CAP 160

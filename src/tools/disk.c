@@ -223,6 +223,11 @@ static void cmd_install(int argc, char **argv) {
         return;
     }
 
+    if (argc > 1 && (streq(argv[1], "tui") || streq(argv[1], "wizard"))) {
+        cmd_execute("hbos-install");
+        return;
+    }
+
     if (argc > 1 && streq(argv[1], "status")) {
         cmd_diskmgr(0, 0);
         return;

@@ -16,8 +16,10 @@ extern const gui_app_module_t gui_app_code;
 extern const gui_app_module_t gui_app_uigallery;
 extern const gui_app_module_t gui_app_browser;
 extern const gui_app_module_t gui_app_hpt;
+extern const gui_app_module_t gui_app_installer;
 
 static const gui_app_module_t *const g_modules[] = {
+    &gui_app_installer,
     &gui_app_hpt,
     &gui_app_calc,
     &gui_app_browser,   /* 浏览器：此前只有 mode 分支、没有模块，P6 后从菜单消失 */

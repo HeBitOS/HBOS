@@ -8,6 +8,7 @@
 #include "../fcntl.h"
 #include "../fs.h"
 #include "../input/mouse.h"
+#include "../module.h"
 #include "../shell/shell.h"
 #include "../net.h"
 #include "../rtc_tz.h"
@@ -928,9 +929,77 @@ static void cmd_tz(int argc, char **argv) {
     tz_show();
 }
 
+static void cmd_lsmod(int argc, char **argv) {
+    (void)argc; (void)argv;
+    char buf[2048];
+    size_t n = hkernel_format_proc_modules(buf, sizeof(buf));
+    if (n == 0) {
+        console_puts("(no modules loaded)\n");
+        return;
+    }
+    console_puts("Module                  Size  Used by\n");
+    console_puts(buf);
+}
+
+static void cmd_insmod(int argc, char **argv) {
+    if (argc < 2) {
+        console_puts("usage: insmod <path.so|path.hko>\n");
+        return;
+    }
+    if (hkernel_load_file(argv[1]) == 0)
+        console_puts("\x1b[32minsmod: loaded \x1b[0m");
+    else
+        console_puts("\x1b[31minsmod: failed \x1b[0m");
+    console_puts(argv[1]);
+    console_putchar('\n');
+}
+
+static void cmd_rmmod(int argc, char **argv) {
+    if (argc < 2) {
+        console_puts("usage: rmmod <module>\n");
+        return;
+    }
+    if (hkernel_module_unload(argv[1]) == 0)
+        console_puts("\x1b[32mrmmod: unloaded \x1b[0m");
+    else
+        console_puts("\x1b[31mrmmod: failed \x1b[0m");
+    console_puts(argv[1]);
+    console_putchar('\n');
+}
+
+static void cmd_hkernel(int argc, char **argv) {
+    if (argc < 2 || strcmp(argv[1], "list") == 0) {
+        cmd_lsmod(argc, argv);
+        return;
+    }
+    if (strcmp(argv[1], "load") == 0 && argc >= 3) {
+        cmd_insmod(2, &argv[1]);
+        return;
+    }
+    if (strcmp(argv[1], "unload") == 0 && argc >= 3) {
+        cmd_rmmod(2, &argv[1]);
+        return;
+    }
+    if (strcmp(argv[1], "update") == 0 && argc >= 4) {
+        if (hkernel_update_file(argv[2], argv[3]) == 0) {
+            console_puts("\x1b[32mhkernel: updated \x1b[0m");
+            console_puts(argv[2]);
+            console_putchar('\n');
+        } else {
+            console_puts("\x1b[31mhkernel: update failed\x1b[0m\n");
+        }
+        return;
+    }
+    console_puts("usage: hkernel [list|load <path.so|path.hko>|unload <name>|update <name> <path.so|path.hko>]\n");
+}
+
 void tool_system_init(void) {
     static const command_t cmds[] = {
         {"mousediag",CMD_GROUP_SYSTEM, "Diagnose mouse input", "mousediag", cmd_mousediag},
+        {"lsmod",   CMD_GROUP_SYSTEM, "List loaded hkernel modules", "lsmod", cmd_lsmod},
+        {"insmod",  CMD_GROUP_SYSTEM, "Load .so/.hko kernel module", "insmod <path.so|path.hko>", cmd_insmod},
+        {"rmmod",   CMD_GROUP_SYSTEM, "Unload kernel module", "rmmod <name>", cmd_rmmod},
+        {"hkernel", CMD_GROUP_SYSTEM, "Manage hkernel modules", "hkernel [list|load|unload|update]", cmd_hkernel},
         {"reboot",  CMD_GROUP_SYSTEM, "Reboot the system",  "reboot",  cmd_reboot},
         {"poweroff",CMD_GROUP_SYSTEM, "Power off the system","poweroff",cmd_poweroff},
         {"startup", CMD_GROUP_SYSTEM, "Set default boot mode (hive/shell/tui)", "startup hive|shell|tui", cmd_startup},

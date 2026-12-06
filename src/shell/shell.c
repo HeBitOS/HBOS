@@ -9,6 +9,7 @@
 #include "../graphics/graphics.h"
 #include "../unistd.h"
 #include "../user/app.h"
+#include "../user/hax_app.h"
 #include "../vfs.h"
 #include "../fs.h"
 #include "../usb_hid.h"
@@ -556,6 +557,42 @@ static void shell_print_app_exit(int ret) {
     console_putchar('\n');
 }
 
+static int shell_execute_argv(int argc, char **argv);
+
+static int forward_to_run(const char *target, const char *opt_arg,
+                          int argc, char **argv, int first_arg) {
+    char *run_argv[MAX_ARGS + 2];
+    int rargc = 0;
+    run_argv[rargc++] = "run";
+    run_argv[rargc++] = (char *)target;
+    if (opt_arg) run_argv[rargc++] = (char *)opt_arg;
+    for (int i = first_arg; i < argc && rargc < MAX_ARGS + 1; i++)
+        run_argv[rargc++] = argv[i];
+    run_argv[rargc] = NULL;
+    return shell_execute_argv(rargc, run_argv);
+}
+
+static const char *resolve_shell_bin(const char *cmd, char *buf, size_t cap) {
+    if (!cmd || !cmd[0]) return NULL;
+    if (cmd[0] == '/' || (cmd[0] == '.' && cmd[1] == '/')) {
+        vfs_node_t *n = vfs_lookup(cmd);
+        return (n && n->type == VFS_NODE_FILE) ? cmd : NULL;
+    }
+    static const char *const dirs[] = { "/bin/", "/usr/bin/", "/usr/local/bin/" };
+    size_t clen = 0;
+    while (cmd[clen]) clen++;
+    for (size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+        size_t dlen = 0;
+        while (dirs[d][dlen]) dlen++;
+        if (dlen + clen + 1 > cap) continue;
+        for (size_t i = 0; i < dlen; i++) buf[i] = dirs[d][i];
+        for (size_t i = 0; i <= clen; i++) buf[dlen + i] = cmd[i];
+        vfs_node_t *n = vfs_lookup(buf);
+        if (n && n->type == VFS_NODE_FILE) return buf;
+    }
+    return NULL;
+}
+
 static int shell_execute_argv(int argc, char **argv) {
     shell_fd_save_t in_save = {0};
     shell_fd_save_t out_save = {0};
@@ -619,6 +656,28 @@ static int shell_execute_argv(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(argv[0], "hpt") == 0 || strcmp(argv[0], "apt") == 0 ||
+        strcmp(argv[0], "apt-get") == 0 || strcmp(argv[0], "pacman") == 0) {
+        const char *style_opt = NULL;
+        if (strcmp(argv[0], "apt") == 0 || strcmp(argv[0], "apt-get") == 0)
+            style_opt = "--style=apt";
+        else if (strcmp(argv[0], "pacman") == 0)
+            style_opt = "--style=pacman";
+        if (hax_app_find("hpt")) {
+            forward_to_run("hpt", style_opt, argc, argv, 1);
+            shell_restore_stdio(&out_save);
+            shell_restore_stdio(&in_save);
+            return 0;
+        }
+    }
+
+    if (hax_app_find(argv[0])) {
+        forward_to_run(argv[0], NULL, argc, argv, 1);
+        shell_restore_stdio(&out_save);
+        shell_restore_stdio(&in_save);
+        return 0;
+    }
+
     if (strcmp(argv[0], "bash") == 0 || strcmp(argv[0], "zsh") == 0) {
         const char *cands[2] = {
             strcmp(argv[0], "bash") == 0 ? "/usr/bin/bash" : "/usr/bin/zsh",
@@ -629,14 +688,7 @@ static int shell_execute_argv(int argc, char **argv) {
             if (vfs_lookup(cands[i])) { found = cands[i]; break; }
         }
         if (found) {
-            char *run_argv[MAX_ARGS + 1];
-            int rargc = 0;
-            run_argv[rargc++] = "run";
-            run_argv[rargc++] = (char *)found;
-            for (int i = 1; i < argc && rargc < MAX_ARGS; i++)
-                run_argv[rargc++] = argv[i];
-            run_argv[rargc] = NULL;
-            shell_execute_argv(rargc, run_argv);
+            forward_to_run(found, NULL, argc, argv, 1);
         } else {
             console_puts(argv[0]);
             console_puts(": not found in /usr/bin or /bin (attach Linux rootfs image)\n");
@@ -644,6 +696,17 @@ static int shell_execute_argv(int argc, char **argv) {
         shell_restore_stdio(&out_save);
         shell_restore_stdio(&in_save);
         return 0;
+    }
+
+    {
+        char bin_buf[256];
+        const char *bin = resolve_shell_bin(argv[0], bin_buf, sizeof(bin_buf));
+        if (bin) {
+            forward_to_run(bin, NULL, argc, argv, 1);
+            shell_restore_stdio(&out_save);
+            shell_restore_stdio(&in_save);
+            return 0;
+        }
     }
 
     shell_restore_stdio(&out_save);
@@ -1221,9 +1284,12 @@ void shell_run(void) {
     } else {
 #if HBOS_ENABLE_GUI
     if (vfs_lookup("/etc/hbos-autostart")) {
-        if (vfs_lookup("/etc/hbos-kde-auto")) {
+        int early_k = kb_poll_key();
+        if (early_k != 't' && early_k != 'T' && vfs_lookup("/etc/hbos-kde-auto")) {
             console_puts("[BOOT] KDE autostart\r\n");
             cmd_execute("kde");
+        } else if (early_k == 't' || early_k == 'T') {
+            console_puts("[BOOT] Shell requested ('t')\r\n");
         } else {
         /* 开机询问：进命令行还是直接进 KDE。
          * 进命令行之后随时可以输入 `kde` 再进桌面（见 src/tools/gui.c 的 cmd_kde）。 */

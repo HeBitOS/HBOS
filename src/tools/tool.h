@@ -1,6 +1,6 @@
 /**
  * @file    tool.h
- * @brief   导出 16 个接口（0 类型 / 0 宏 / 16 函数）
+ * @brief   导出 17 个接口（0 类型 / 0 宏 / 17 函数）
  *
  * @layer   tools
  * @owner   src/tools/
@@ -25,6 +25,7 @@
  *         tool_cc_init       （待补）
  *         tool_cppe_init     （待补）
  *         tool_audio_init    （待补）
+ *         tool_installer_init 注册交互式 TUI/自动化磁盘安装向导 hbos-install
  *         tool_init_all      （待补）
  */
 #ifndef HBOS_TOOL_H
@@ -62,6 +63,7 @@ void tool_net_init(void);
 void tool_cc_init(void);
 void tool_cppe_init(void);
 void tool_audio_init(void);
+void tool_installer_init(void);
 
 // 聚合初始化 — 注册所有内建工具
 static inline void tool_init_all(void) {
@@ -73,6 +75,7 @@ static inline void tool_init_all(void) {
     tool_app_init();
     tool_ata_init();
     tool_disk_init();
+    tool_installer_init();
 #if HBOS_ENABLE_GUI
     tool_gui_init();
 #endif

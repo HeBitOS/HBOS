@@ -47,6 +47,8 @@
 #include "../gui/browser_layout.h"
 #include "../gui/app_registry.h"
 
+static int g_drag_bypass_glass = 0;
+
 /* app_imgview.c / app_hexview.c 各自路径 setter，供 gui_open_selected_file()
  * 打开对应查看器前写入要打开的文件路径 */
 /* ── 浏览器私有状态 ───────────────────────────────────────────
@@ -4055,7 +4057,7 @@ static void draw_one_window(int w, int h, gui_state_t *st, int idx) {
      *
      * 必须在画窗口框**之前**做——模糊读的是当前表面上已经画好的东西
      * （壁纸 + 更低层的窗口），窗口框一旦画上去就把它盖住了。 */
-    int glass_on = st->glass_enabled && win->opacity >= 255 &&
+    int glass_on = st->glass_enabled && !g_drag_bypass_glass && win->opacity >= 255 &&
                    win->anim_type == WM_ANIM_NONE && win->state != WM_STATE_MAXIMIZED;
     if (glass_on) {
         int rr = ui_s(12);
@@ -7671,10 +7673,11 @@ static void cmd_gui(int argc, char **argv) {
         st.status = "图形缓冲分配失败";
     }
 
-    /* gui <url>：跳过桌面直接打开浏览器并加载，方便脚本化验证（截图/
-     * 自动化测试），不影响正常无参数启动。 */
+    /* gui <url> | gui --installer：跳过桌面直接打开对应应用窗口 */
     if (argc > 1 && argv[1][0]) {
-        if (gui_open_window(&st, WM_WIN_APP, GUI_APP_BROWSER, 0) >= 0) {
+        if (strcmp(argv[1], "--installer") == 0) {
+            (void)gui_open_window(&st, WM_WIN_APP, GUI_APP_INSTALLER, 0);
+        } else if (gui_open_window(&st, WM_WIN_APP, GUI_APP_BROWSER, 0) >= 0) {
             browser_init(&st);
             strncpy(bs()->url, argv[1], BROWSER_URL_CAP - 1);
             bs()->url[BROWSER_URL_CAP - 1] = 0;
@@ -9137,6 +9140,10 @@ static void cmd_gui(int argc, char **argv) {
             last_buttons = st.buttons;
             skip_input:;
 
+            int drag_active = (dragging_window >= 0 || appwin_drag >= 0 ||
+                               resizing_window >= 0);
+            if (g_drag_bypass_glass && !drag_active) redraw = 1;
+            g_drag_bypass_glass = drag_active;
             if (redraw) {
                 gui_dirty_reset();
                 if (dragging_window >= 0) {
@@ -9343,7 +9350,7 @@ static void cmd_gui(int argc, char **argv) {
         hiv_autosave_tick(&st);
         /* 玻璃在增量帧上会采样到旧模糊输出（残影根源）：任何一次增量
          * 帧里碰过玻璃，就安排下一帧整屏重画（从干净背景重采样）。 */
-        if (glass_full_requested()) {
+        if (!g_drag_bypass_glass && glass_full_requested()) {
             glass_clear_full_request();
             gui_dirty_mark_full();
         }

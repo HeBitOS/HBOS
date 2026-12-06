@@ -33,9 +33,10 @@ extern void console_puts(const char *text);
 #define DISTRO_HBOS_VERSION "0.2"
 #endif
 
-#define DISTRO_CONF_PATH "/etc/hbos-distro.conf"
-#define DISTRO_ID_MAX    16
-#define DISTRO_TEXT_MAX  1024
+#define DISTRO_CONF_PATH     "/etc/hbos-distro.conf"
+#define HPT_CONF_PATH        "/etc/hpt.d/config"
+#define DISTRO_ID_MAX        16
+#define DISTRO_TEXT_MAX      1024
 
 /* ── Debian 版本 ──────────────────────────────────────────────
  *
@@ -399,6 +400,30 @@ int distro_use(const char *id) {
  * 重启又变回 hbos，切换看起来就像没生效。
  */
 void distro_seed_init(void) {
+    if (!vfs_lookup("/etc/passwd")) {
+        (void)distro_write_file(
+            "/etc/passwd",
+            "root:x:0:0:root:/:/bin/sh\n"
+            "nobody:x:65534:65534:nobody:/:/bin/false\n");
+    }
+    if (!vfs_lookup("/etc/group")) {
+        (void)distro_write_file(
+            "/etc/group",
+            "root:x:0:\n"
+            "nobody:x:65534:\n"
+            "nogroup:x:65534:\n");
+    }
+    if (!vfs_lookup(HPT_CONF_PATH)) {
+        (void)distro_write_file(
+            HPT_CONF_PATH,
+            "# /etc/hpt.d/config - HPT v2 configuration\n"
+            "style=apt\n"
+            "sources=debian,aur,hpt\n"
+            "hpt_repo=https://pkg.hbos.local/hpt\n"
+            "debian_mirror=https://mirrors.tuna.tsinghua.edu.cn/debian\n"
+            "aur_mirror=https://mirrors.tuna.tsinghua.edu.cn/archlinux\n"
+            "hkernel_updates=true\n");
+    }
     if (vfs_lookup(DISTRO_CONF_PATH)) {
         /* 有状态文件 = 之前配过，只补齐可能缺失的文件，不改 primary。 */
         distro_state_load();
