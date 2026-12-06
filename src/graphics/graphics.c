@@ -746,9 +746,11 @@ static uint64_t console_lock_acquire(void) {
         g_console_depth[me]++;
         return flags;
     }
+    extern void smp_tlb_poll(void);
     uint32_t spins = 0;
     while (__sync_lock_test_and_set(&g_console_lock, 1U)) {
         if (++spins > CONSOLE_SPIN_LIMIT) break;   /* 降级：不再等，直接写 */
+        smp_tlb_poll();
         __asm__ volatile("pause");
     }
     g_console_owner = me;

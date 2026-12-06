@@ -1,4 +1,6 @@
 #include "mouse.h"
+#include "linux_input.h"
+#include "../graphics/graphics.h"
 #include "../usb_hid.h"
 #include "../core/cpu.h"
 #include "../core/io.h"
@@ -23,27 +25,20 @@
 #define PS2_MAX_STALL_SPINS 500000U
 
 static int mouse_ready;
+static int ps2_ready;
+static int usb_ready;
 static int mouse_backend;
 static int mouse_packet_size = 3;
 /**
  * @brief PS/2 初始化成功后，还没收到任何数据包的累计轮询次数
  *
- * 真机问题：部分芯片组（以及某些虚拟化）的 i8042 aux 端口会对 0xF4 回 ACK，
- * 让 `ps2_mouse_init()` 判定"PS/2 鼠标就绪"，但端口上其实没有鼠标 —— 此后
- * `mouse_poll()` 永远什么都收不到，而 USB 后端**已经不会再被尝试**（init 只
- * 跑一次）。纯 USB 鼠标的整机（很多迷你主机/一体机）就会表现成"鼠标没有
- * 驱动"。
- *
- * 对策：PS/2 就绪后给它一段宽限期（见 MOUSE_PS2_PROBE_POLLS），期间若始终
- * 没有任何字节到达，就认定误判，切到 USB 后端。宽限期按"轮询次数"而不是
- * 时间计算，因为 GUI 主循环的轮询频率随负载变化，按次数更稳定。
+ * 宽限期按"轮询次数"计算；超时后仅尝试补充初始化 USB 鼠标（不关闭 PS/2），
+ * 让双后端都能独立工作，避免开机 1.2 秒未动鼠标就把 PS/2 误切走。
  */
 static uint32_t ps2_silent_polls;
 /** @brief PS/2 宽限期：约 1~2 秒（GUI 主循环通常每帧轮询一次） */
 #define MOUSE_PS2_PROBE_POLLS 120U
 
-/** @brief 尝试从 PS/2 切到 USB 后端（PS/2 被误判时用）；成功返回 1 */
-static int mouse_fallback_to_usb(void);
 /** @brief PS/2 原始队列里是否还有待解析字节 */
 static int ps2_mouse_has_data(void);
 static uint8_t packet[4];
@@ -254,37 +249,48 @@ fail:
     return -1;
 }
 
+static volatile uint32_t mouse_init_busy;
+
 int mouse_init(void) {
-    mouse_ready = 0;
-    mouse_backend = MOUSE_BACKEND_NONE;
+    while (__atomic_exchange_n(&mouse_init_busy, 1, __ATOMIC_ACQUIRE) != 0)
+        cpu_relax();
 
-    ps2_silent_polls = 0;
-    if (ps2_mouse_init() == 0) {
-        mouse_ready = 1;
+    if (!mouse_ready) {
+        ps2_ready = 0;
+        usb_ready = 0;
+        ps2_silent_polls = 0;
+    }
+
+    if (!ps2_ready && ps2_mouse_init() == 0)
+        ps2_ready = 1;
+    if (!usb_ready && usb_mouse_init() == 0)
+        usb_ready = 1;
+
+    if (ps2_ready && usb_ready)
+        mouse_backend = MOUSE_BACKEND_PS2; /* compatible enum; backend_name reports ps2+usb */
+    else if (ps2_ready)
         mouse_backend = MOUSE_BACKEND_PS2;
-        return 0;
-    }
-
-    if (usb_mouse_init() == 0) {
-        mouse_ready = 1;
+    else if (usb_ready)
         mouse_backend = MOUSE_BACKEND_USB;
-        return 0;
-    }
+    else
+        mouse_backend = MOUSE_BACKEND_NONE;
 
-    return -1;
+    int ready = (ps2_ready || usb_ready) ? 1 : 0;
+    __atomic_store_n(&mouse_ready, ready, __ATOMIC_RELEASE);
+    __atomic_store_n(&mouse_init_busy, 0, __ATOMIC_RELEASE);
+    return ready ? 0 : -1;
 }
 
 void mouse_shutdown(void) {
     if (!mouse_ready) return;
-    if (mouse_backend != MOUSE_BACKEND_PS2) {
-        mouse_ready = 0;
-        mouse_backend = MOUSE_BACKEND_NONE;
-        return;
+    if (ps2_ready) {
+        (void)write_mouse(0xF5);
+        (void)read_ack();
+        flush_output();
     }
-    (void)write_mouse(0xF5);
-    (void)read_ack();
-    flush_output();
-    mouse_ready = 0;
+    __atomic_store_n(&mouse_ready, 0, __ATOMIC_RELEASE);
+    ps2_ready = 0;
+    usb_ready = 0;
     mouse_backend = MOUSE_BACKEND_NONE;
     packet_i = 0;
 }
@@ -325,30 +331,59 @@ static int ps2_mouse_has_data(void) {
     return mouse_raw_tail != mouse_raw_head;
 }
 
-/* 每个鼠标包对应一个事件。之前是把一轮里所有包累加成"一个"事件，只保留
- * 最后的按键状态——QEMU 的 sendkey/mouse_button 是瞬间按下+松开，两次边沿
- * 会被合并成 buttons=0 的单个事件，GUI 于是完全看不到这次点击。真机上人手
- * 点击跨越多帧所以掩盖了这个 bug。 */
-#define PS2_Q 16
-static mouse_event_t ps2_q[PS2_Q];
-static uint8_t ps2_q_head, ps2_q_tail;
+/* 每个鼠标包对应一个事件。PS/2 与 USB 各自独立拥有 64 槽带锁事件环：
+ * 1) PIT IRQ0 的 mouse_drain_irq() 只调用 *_pump* 往环里入队并同步注入 evdev，
+ *    不再偷吃并丢弃原生 GUI 待读取的 mouse_poll() 事件；
+ * 2) 队列满时淘汰最旧事件（前进 tail），确保最新的移动与按键绝不丢失。 */
+#define MOUSE_EVENT_Q 64
 
-static void ps2_q_push(int dx, int dy, int dz, int buttons) {
-    uint8_t next = (uint8_t)((ps2_q_head + 1) & (PS2_Q - 1));
-    if (next == ps2_q_tail) return;   /* 满：丢最旧的移动，按键不丢 */
-    ps2_q[ps2_q_head].dx = dx;
-    ps2_q[ps2_q_head].dy = dy;
-    ps2_q[ps2_q_head].dz = dz;
-    ps2_q[ps2_q_head].buttons = buttons;
-    ps2_q_head = next;
+typedef struct {
+    mouse_event_t buf[MOUSE_EVENT_Q];
+    uint8_t head;
+    uint8_t tail;
+    spinlock_t lock;
+    int last_buttons;
+} mouse_queue_t;
+
+static mouse_queue_t ps2_queue;
+static mouse_queue_t usb_queue;
+
+static void mouse_queue_push(mouse_queue_t *q, int dx, int dy, int dz,
+                             int buttons) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&q->lock);
+    uint8_t next = (uint8_t)((q->head + 1) & (MOUSE_EVENT_Q - 1));
+    if (next == q->tail)
+        q->tail = (uint8_t)((q->tail + 1) & (MOUSE_EVENT_Q - 1));
+    q->buf[q->head].dx = dx;
+    q->buf[q->head].dy = dy;
+    q->buf[q->head].dz = dz;
+    q->buf[q->head].buttons = (uint8_t)(buttons & 0x07);
+    q->head = next;
+    spinlock_release(&q->lock);
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
-static void ps2_button_edge(int buttons) {
-    static int last_buttons = 0;
-    if (buttons != last_buttons) {
-        kb_clear_modifiers();
-        last_buttons = buttons;
+static int mouse_queue_pop(mouse_queue_t *q, mouse_event_t *ev) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&q->lock);
+    int got = 0;
+    int edge_changed = 0;
+    if (q->tail != q->head) {
+        *ev = q->buf[q->tail];
+        q->tail = (uint8_t)((q->tail + 1) & (MOUSE_EVENT_Q - 1));
+        if ((int)ev->buttons != q->last_buttons) {
+            q->last_buttons = (int)ev->buttons;
+            edge_changed = 1;
+        }
+        got = 1;
     }
+    spinlock_release(&q->lock);
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+    if (edge_changed) kb_clear_modifiers();
+    return got;
 }
 
 /* ── 包流自愈 ─────────────────────────────────────────────────
@@ -371,13 +406,12 @@ static void ps2_resync_check(void) {
     sync_oks = 0;
 }
 
-static int ps2_mouse_poll(mouse_event_t *ev) {
-    if (ps2_q_tail != ps2_q_head) {
-        *ev = ps2_q[ps2_q_tail];
-        ps2_q_tail = (uint8_t)((ps2_q_tail + 1) & (PS2_Q - 1));
-        ps2_button_edge(ev->buttons);
-        return 1;
-    }
+static volatile uint32_t ps2_pump_busy;
+static volatile uint32_t usb_pump_busy;
+
+static void ps2_mouse_pump_raw(void) {
+    if (!ps2_ready) return;
+    if (__atomic_exchange_n(&ps2_pump_busy, 1, __ATOMIC_ACQUIRE) != 0) return;
 
     while (1) {
         int queued = ps2_mouse_dequeue_byte();
@@ -419,22 +453,15 @@ static int ps2_mouse_poll(mouse_event_t *ev) {
         if (packet[0] & 0x10) x -= 256;
         if (packet[0] & 0x20) y -= 256;
         if (packet[0] & 0xC0) {
-            /* X/Y 溢出位：这份样本不可信（多半是流丢过字节后凑出来的
-             * 假包）。旧行为只把溢出的那一轴清 0——0x40 一旦被错误置位，
-             * X 就恒为 0，正好是"只能沿 Y 移动"的症状。整包丢弃：
-             * 高速甩鼠标丢一个样本肉眼不可见。 */
+            /* X/Y 溢出位：整包丢弃，避免锁死单轴。 */
             continue;
         }
-        /* 不再以"连续 X==0 && Y!=0"翻转 mouse_packet_size：纯竖直移动
-         * 超过 24 包会误翻包长，反而造成 PS/2 字节流错位、鼠标乱飞和假滚轮。 */
         int z = 0;
         if (mouse_packet_size == 4) {
             z = (int)(packet[3] & 0x0F);
             if (z & 0x08) z -= 16;
         }
-        /* 运行时错位自检：设备其实是 3 字节包时，被当成第 4 字节的往往是
-         * 下一个包的 flags(0x08 起) —— z 会连续恒为同一个非零值。
-         * 连续 24 包如此就认定错位，退回 3 字节并重置解析。 */
+        /* 运行时错位自检：设备是 3 字节却按 4 字节解析时退回 3 字节。 */
         {
             static int last_z, z_stuck;
             if (mouse_packet_size == 4 && z != 0 && z == last_z) {
@@ -448,10 +475,8 @@ static int ps2_mouse_poll(mouse_event_t *ev) {
             }
             last_z = z;
         }
-        /* 同时原子注入 evdev（/dev/input/event1）：单包合成一个带时间戳的
-         * 完整 evdev 帧（REL_X + REL_Y + REL_WHEEL + BTN_* + SYN_REPORT）。
-         * PS/2 IntelliMouse 滚轮向上为 -1、向下为 +1，Linux REL_WHEEL 相反，
-         * 所以这里取 -z。 */
+        /* 原子注入 evdev（/dev/input/event1）供 KDE/Wayland 使用，并同时
+         * 压入 ps2_queue 供原生 HBOS GUI 读取——两条消费路径互不抢占。 */
         {
             extern int evdev_inject_mouse_frame(uint32_t dev, int32_t dx,
                                                 int32_t dy, int32_t wheel,
@@ -459,123 +484,134 @@ static int ps2_mouse_poll(mouse_event_t *ev) {
             (void)evdev_inject_mouse_frame(1, x, -y, -z,
                                            (uint32_t)(packet[0] & 0x07));
         }
-        ps2_q_push(x, -y, -z, (int)(packet[0] & 0x07));
+        mouse_queue_push(&ps2_queue, x, -y, -z, (int)(packet[0] & 0x07));
     }
 
-    if (ps2_q_tail != ps2_q_head) {
-        *ev = ps2_q[ps2_q_tail];
-        ps2_q_tail = (uint8_t)((ps2_q_tail + 1) & (PS2_Q - 1));
-        ps2_button_edge(ev->buttons);
-        return 1;
-    }
-    return 0;
+    __atomic_store_n(&ps2_pump_busy, 0, __ATOMIC_RELEASE);
 }
 
+static int ps2_mouse_poll(mouse_event_t *ev) {
+    ps2_mouse_pump_raw();
+    return mouse_queue_pop(&ps2_queue, ev);
+}
+
+void mouse_inject_external(int dx, int dy, int dz, uint32_t buttons) {
+    mouse_queue_push(&usb_queue, dx, dy, dz,
+                     (int)(buttons & (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE)));
+}
+
+static void usb_mouse_pump(void) {
+    static uint32_t last_usb_buttons[HID_MAX_DEVICES];
+    static int usb_abs_seeded[HID_MAX_DEVICES];
+    static int32_t usb_abs_last_x[HID_MAX_DEVICES];
+    static int32_t usb_abs_last_y[HID_MAX_DEVICES];
+    if (!usb_ready) return;
+    if (__atomic_exchange_n(&usb_pump_busy, 1, __ATOMIC_ACQUIRE) != 0) return;
+
+    hid_mouse_report_t report;
+    if (usb_mouse_get_report(&report) == 0) {
+        int di = (report.dev_index >= 0 && report.dev_index < HID_MAX_DEVICES)
+                     ? report.dev_index : 0;
+        int dx = report.dx;
+        int dy = report.dy;
+        if (report.is_abs) {
+            uint32_t fb_w = 1280U, fb_h = 800U;
+            fb_info_t fb;
+            if (fb_get_info(&fb) == 0 && fb.width > 0 && fb.height > 0) {
+                fb_w = (uint32_t)fb.width;
+                fb_h = (uint32_t)fb.height;
+            }
+            if (linux_input_abs_to_rel_delta(
+                    report.dx, report.dy,
+                    report.abs_min_x, report.abs_max_x,
+                    report.abs_min_y, report.abs_max_y,
+                    fb_w, fb_h, &usb_abs_seeded[di],
+                    &usb_abs_last_x[di], &usb_abs_last_y[di],
+                    &dx, &dy) < 0) {
+                dx = 0;
+                dy = 0;
+            }
+        }
+        if (!(dx == 0 && dy == 0 && report.dz == 0 &&
+              report.buttons == last_usb_buttons[di])) {
+            last_usb_buttons[di] = report.buttons;
+            if (report.is_abs) {
+                extern int evdev_inject_abs_frame(uint32_t dev, int32_t abs_x,
+                                                  int32_t abs_y, int32_t max_x,
+                                                  int32_t max_y, int32_t wheel,
+                                                  uint32_t buttons);
+                int32_t rx = report.abs_max_x > report.abs_min_x
+                    ? (report.abs_max_x - report.abs_min_x) : 32767;
+                int32_t ry = report.abs_max_y > report.abs_min_y
+                    ? (report.abs_max_y - report.abs_min_y) : 32767;
+                (void)evdev_inject_abs_frame(1, report.dx - report.abs_min_x,
+                                             report.dy - report.abs_min_y, rx, ry,
+                                             report.dz,
+                                             (uint32_t)(report.buttons & 0x07));
+            } else {
+                extern int evdev_inject_mouse_frame(uint32_t dev, int32_t dx,
+                                                    int32_t dy, int32_t wheel,
+                                                    uint32_t buttons);
+                (void)evdev_inject_mouse_frame(1, dx, dy, report.dz,
+                                               (uint32_t)(report.buttons & 0x07));
+            }
+            mouse_queue_push(&usb_queue, dx, dy, report.dz,
+                             (int)(report.buttons &
+                                   (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE)));
+        }
+    }
+
+    __atomic_store_n(&usb_pump_busy, 0, __ATOMIC_RELEASE);
+}
 
 /**
  * @brief USB 后端取一次鼠标事件
- *
- * 注意 `hid_mouse_report_t` 里已经是**解好的状态**（usb_hid.c 按报告描述符
- * 的字段布局解位），这里的 dx/dy/dz 可能是 8/12/16 位，不再假定 int8_t；
- * 位移依旧按 PS/2 后端同样的约定累加到 mouse_event_t。
  */
 static int usb_mouse_poll(mouse_event_t *ev) {
-    static uint32_t last_usb_buttons = 0;
-    hid_mouse_report_t report;
-    if (usb_mouse_get_report(&report) < 0) return 0;
-    if (report.dx == 0 && report.dy == 0 && report.dz == 0 &&
-        report.buttons == last_usb_buttons) return 0;
-
-    if (report.buttons != last_usb_buttons) {
-        kb_clear_modifiers();
-        last_usb_buttons = report.buttons;
-    }
-
-    ev->dx = report.dx;
-    ev->dy = report.dy;
-    ev->dz = report.dz;
-    ev->buttons = (int)(report.buttons & (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE));
-    {
-        extern int evdev_inject_mouse_frame(uint32_t dev, int32_t dx,
-                                            int32_t dy, int32_t wheel,
-                                            uint32_t buttons);
-        (void)evdev_inject_mouse_frame(1, report.dx, report.dy, report.dz,
-                                       (uint32_t)(report.buttons & 0x07));
-    }
-    return 1;
+    usb_mouse_pump();
+    return mouse_queue_pop(&usb_queue, ev);
 }
 
 /**
- * @brief 定时器侧排空鼠标原始字节并解析（供无人调用 mouse_poll 的场景）
+ * @brief 定时器侧排空鼠标原始字节并解析，同步注入 evdev 与本地事件环
  *
- * 鼠标包原本只在 mouse_poll() 里解析，而 KDE/Wayland 会话不调用它，
- * 于是 /dev/input/event1 永远没有事件、指针完全不动。
- * 由 PIT 定时器周期性调用这里，把积压的字节解析掉 —— 解析过程中会同步
- * 注入 evdev（见 packet 处理里的 evdev_inject_rel/btn）。
+ * 不在 IRQ0（IF=0）上下文内调用 mouse_init()，也不再调用 mouse_poll(&ev)
+ * 把原生 GUI 的事件偷走丢弃。
  */
 static volatile uint32_t mouse_drain_busy;
 
 void mouse_drain_irq(void) {
-    /* 只在使用 HBOS 自己的 GUI 时才会调 mouse_init()；KDE/Wayland 会话
-     * 走的是 /dev/input/event1，没人初始化 PS/2 鼠标，所以这里按需拉起。 */
+    if (!__atomic_load_n(&mouse_ready, __ATOMIC_ACQUIRE))
+        return;
     if (__atomic_exchange_n(&mouse_drain_busy, 1, __ATOMIC_ACQUIRE) != 0)
         return;
-    if (!mouse_ready) {
-        extern int mouse_init(void);
-        (void)mouse_init();
-        if (!mouse_ready) {
-            __atomic_store_n(&mouse_drain_busy, 0, __ATOMIC_RELEASE);
-            return;
-        }
-    }
-    mouse_event_t ev;
-    for (int i = 0; i < 32; i++) {
-        if (!mouse_poll(&ev)) break;
-    }
+    if (ps2_ready) ps2_mouse_pump_raw();
+    if (usb_ready) usb_mouse_pump();
     __atomic_store_n(&mouse_drain_busy, 0, __ATOMIC_RELEASE);
 }
 
 int mouse_poll(mouse_event_t *ev) {
-    if (!mouse_ready || !ev) return 0;
-    if (mouse_backend == MOUSE_BACKEND_USB) return usb_mouse_poll(ev);
-    if (mouse_backend == MOUSE_BACKEND_PS2) {
-        int got = ps2_mouse_poll(ev);
-        if (got) {
+    if (!__atomic_load_n(&mouse_ready, __ATOMIC_ACQUIRE) || !ev) return 0;
+    if (ps2_ready) {
+        if (ps2_mouse_poll(ev)) {
             ps2_silent_polls = 0;
-            return got;
+            return 1;
         }
-        /* PS/2 一直没数据：过了宽限期就尝试切 USB（真机纯 USB 鼠标场景）。
-         * 判定用"原始队列是否有字节"而不是"poll 是否有事件"：移动量为 0 的
-         * 数据包解析成功但不产生事件，那说明 PS/2 是活的，不该被判为误判。 */
         if (ps2_mouse_has_data()) {
             ps2_silent_polls = 0;
-            return 0;
+        } else if (!usb_ready) {
+            if (ps2_silent_polls < MOUSE_PS2_PROBE_POLLS) {
+                ps2_silent_polls++;
+            } else {
+                ps2_silent_polls = 0;
+                if (usb_mouse_init() == 0)
+                    usb_ready = 1; /* 仅补充启用 USB，绝不关闭 PS/2 */
+            }
         }
-        if (ps2_silent_polls < MOUSE_PS2_PROBE_POLLS) {
-            ps2_silent_polls++;
-            return 0;
-        }
-        ps2_silent_polls = 0;
-        if (mouse_fallback_to_usb()) return usb_mouse_poll(ev);
-        return 0;
     }
+    if (usb_ready && usb_mouse_poll(ev))
+        return 1;
     return 0;
-}
-
-/**
- * @brief PS/2 无数据时尝试改用 USB 后端
- *
- * 只在"PS/2 队列空 + USB 上确实有鼠标设备"时才切换，避免把一台真的接了
- * PS/2 鼠标、只是暂时没动的机器误切走。切换后原 PS/2 端口保持使能状态，
- * 不影响键盘（键盘走 IRQ1，与本端口无关）。
- *
- * @return 1 已切到 USB 且就绪，0 未切换
- */
-static int mouse_fallback_to_usb(void) {
-    if (usb_mouse_init() != 0) return 0;
-    mouse_backend = MOUSE_BACKEND_USB;
-    ps2_silent_polls = 0;
-    return 1;
 }
 
 int mouse_is_ready(void) {
@@ -583,7 +619,8 @@ int mouse_is_ready(void) {
 }
 
 const char *mouse_backend_name(void) {
-    if (mouse_backend == MOUSE_BACKEND_PS2) return "ps2";
-    if (mouse_backend == MOUSE_BACKEND_USB) return "usb-hid";
+    if (ps2_ready && usb_ready) return "ps2+usb";
+    if (ps2_ready) return "ps2";
+    if (usb_ready) return "usb-hid";
     return "none";
 }

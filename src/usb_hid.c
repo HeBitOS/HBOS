@@ -13,6 +13,7 @@
 
 #include "usb_hid.h"
 #include "usb_host.h"
+#include "input/linux_input.h"
 #include "core/heap.h"
 #include "core/wait.h"
 #include "string.h"
@@ -28,11 +29,19 @@ static void hid_dbg_hex8(uint8_t v) {
 static hid_device_t hid_devices[HID_MAX_DEVICES];
 static int hid_count;
 static hid_kbd_report_t last_report;
+static hid_kbd_report_t prev_kbd_reports[HID_MAX_DEVICES];
+static uint8_t prev_kbd_valid[HID_MAX_DEVICES];
+static int usb_kbd_linux_dev = -1;
 static int usb_kbd_initialized;
 static int usb_kbd_index = -1;
 static int usb_hid_initialized;
 static int usb_mouse_initialized;
 static int usb_mouse_index = -1;
+static int prev_mouse_x[HID_MAX_DEVICES];
+static int prev_mouse_y[HID_MAX_DEVICES];
+static uint32_t prev_mouse_buttons[HID_MAX_DEVICES];
+static uint8_t prev_mouse_valid[HID_MAX_DEVICES];
+static int last_mouse_poll_idx = -1;
 
 #define USB_KEY_UP      0x100
 #define USB_KEY_DOWN    0x101
@@ -408,6 +417,9 @@ int hid_get_mouse_report(int idx, hid_mouse_report_t *report) {
                                        dev->interval);
     if (got < 0) return -1;
 
+    memset(report, 0, sizeof(*report));
+    report->dev_index = idx;
+
     if (!dev->mouse_boot_mode && dev->mouse_layout_count > 0) {
         /* 多个布局（多个 Report ID）时按报文首字节挑：带 ID 的报告首字节就是
          * Report ID；无 ID 的报告（report_id==0）与之不会同时存在。 */
@@ -421,10 +433,20 @@ int hid_get_mouse_report(int idx, hid_mouse_report_t *report) {
         uint32_t buttons = 0;
         if (hid_mouse_decode(layout, raw, (uint32_t)got, &dx, &dy, &wheel,
                              &buttons) == 0) {
+            report->dev_index = idx;
             report->buttons = buttons;
             report->dx = dx;
             report->dy = dy;
             report->dz = wheel;
+            report->is_abs = layout->xy_relative ? 0 : 1;
+            if (report->is_abs) {
+                report->abs_min_x = layout->x_min;
+                report->abs_max_x = (layout->x_max > layout->x_min)
+                    ? layout->x_max : 32767;
+                report->abs_min_y = layout->y_min;
+                report->abs_max_y = (layout->y_max > layout->y_min)
+                    ? layout->y_max : 32767;
+            }
             return 0;
         }
         /* 布局解不动（例如设备其实还在 boot 格式）：落到 boot 布局试一次，
@@ -432,6 +454,7 @@ int hid_get_mouse_report(int idx, hid_mouse_report_t *report) {
     }
 
     if (got < 3) return -1;
+    report->dev_index = idx;
     hid_mouse_decode_boot(raw, got, report);
     return 0;
 }
@@ -448,6 +471,56 @@ int usb_hid_init(void) {
     return 0;
 }
 
+static void usb_kbd_dispatch_linux(int idx, const hid_kbd_report_t *report) {
+    if (idx < 0 || idx >= HID_MAX_DEVICES || !report) return;
+    if (usb_kbd_linux_dev < 0) {
+        usb_kbd_linux_dev = linux_input_register_device(
+            "USB HID Keyboard", 0x03, 0x0000, 0x0001, 0, 0);
+    }
+    hid_kbd_report_t empty;
+    memset(&empty, 0, sizeof(empty));
+    const hid_kbd_report_t *prev = prev_kbd_valid[idx] ? &prev_kbd_reports[idx] : &empty;
+
+    uint8_t mod_diff = prev->modifiers ^ report->modifiers;
+    for (uint8_t b = 0; b < 8U; b++) {
+        if (mod_diff & (uint8_t)(1U << b)) {
+            uint16_t code = linux_hid_mod_to_keycode(b);
+            if (code)
+                linux_input_report_key(usb_kbd_linux_dev, code,
+                                       (report->modifiers >> b) & 1U);
+        }
+    }
+
+    for (int i = 0; i < 6; i++) {
+        uint8_t okc = prev->keys[i];
+        if (!okc) continue;
+        int still_held = 0;
+        for (int j = 0; j < 6; j++) {
+            if (report->keys[j] == okc) { still_held = 1; break; }
+        }
+        if (!still_held) {
+            uint16_t code = linux_hid_usage_to_keycode(okc);
+            if (code) linux_input_report_key(usb_kbd_linux_dev, code, 0);
+        }
+    }
+
+    for (int i = 0; i < 6; i++) {
+        uint8_t nkc = report->keys[i];
+        if (!nkc) continue;
+        int was_held = 0;
+        for (int j = 0; j < 6; j++) {
+            if (prev->keys[j] == nkc) { was_held = 1; break; }
+        }
+        if (!was_held) {
+            uint16_t code = linux_hid_usage_to_keycode(nkc);
+            if (code) linux_input_report_key(usb_kbd_linux_dev, code, 1);
+        }
+    }
+
+    prev_kbd_reports[idx] = *report;
+    prev_kbd_valid[idx] = 1;
+}
+
 /** 初始化 USB HID 键盘（由 shell 调用） */
 int usb_kbd_init(void) {
     if (usb_kbd_initialized) return 0;
@@ -460,11 +533,17 @@ int usb_kbd_init(void) {
     }
     if (usb_kbd_index < 0) return -1;
     memset(&last_report, 0, sizeof(last_report));
+    memset(prev_kbd_reports, 0, sizeof(prev_kbd_reports));
+    memset(prev_kbd_valid, 0, sizeof(prev_kbd_valid));
+    if (usb_kbd_linux_dev < 0) {
+        usb_kbd_linux_dev = linux_input_register_device(
+            "USB HID Keyboard", 0x03, 0x0000, 0x0001, 0, 0);
+    }
     usb_kbd_initialized = 1;
     return 0;
 }
 
-/** 从 USB 键盘读取一个字符，无输入返回 0 */
+/** 从所有活跃 USB HID 键盘读取字符，并转发完整按下/松开事件到 Linux input 兼容层 */
 int usb_kbd_getc(void) {
     if (!usb_kbd_initialized) {
         static uint64_t retry_deadline;
@@ -480,31 +559,41 @@ int usb_kbd_getc(void) {
     if (!pit_deadline_reached(poll_deadline)) return 0;
     poll_deadline = pit_deadline_after_ms(15);
 
-    hid_kbd_report_t report;
-    if (hid_get_keyboard_report(usb_kbd_index, &report) < 0) return 0;
+    int ret_char = 0;
+    hid_kbd_report_t empty;
+    memset(&empty, 0, sizeof(empty));
 
-    /* 检查是否有新的按键（与上次报告比较） */
-    int shift = (report.modifiers & 0x22) != 0; /* Left/Right Shift */
-    int ctrl = (report.modifiers & 0x11) != 0;  /* Left/Right Ctrl */
+    for (int d = 0; d < hid_count; d++) {
+        if (!hid_devices[d].active || hid_devices[d].type != HID_KEYBOARD)
+            continue;
+        hid_kbd_report_t report;
+        if (hid_get_keyboard_report(d, &report) < 0) continue;
 
-    for (int i = 0; i < 6; i++) {
-        uint8_t kc = report.keys[i];
-        if (kc == 0) continue;
-        /* 检查此键是否在上次报告中已按下 */
-        int was_pressed = 0;
-        for (int j = 0; j < 6; j++) {
-            if (last_report.keys[j] == kc) { was_pressed = 1; break; }
+        const hid_kbd_report_t *prev = prev_kbd_valid[d] ? &prev_kbd_reports[d] : &empty;
+        if (ret_char == 0) {
+            int shift = (report.modifiers & 0x22) != 0; /* Left/Right Shift */
+            int ctrl = (report.modifiers & 0x11) != 0;  /* Left/Right Ctrl */
+            for (int i = 0; i < 6; i++) {
+                uint8_t kc = report.keys[i];
+                if (kc == 0 || kc >= 128) continue;
+                int was_pressed = 0;
+                for (int j = 0; j < 6; j++) {
+                    if (prev->keys[j] == kc) { was_pressed = 1; break; }
+                }
+                if (!was_pressed) {
+                    int ch = usb_keycode_to_key(kc, shift, ctrl);
+                    if (ch != 0) {
+                        ret_char = ch;
+                        break;
+                    }
+                }
+            }
         }
-        if (was_pressed) continue; /* 重复按键跳过 */
-
-        if (kc < 128) {
-            last_report = report;
-            return usb_keycode_to_key(kc, shift, ctrl);
-        }
+        usb_kbd_dispatch_linux(d, &report);
+        if (d == usb_kbd_index) last_report = report;
     }
 
-    last_report = report;
-    return 0;
+    return ret_char;
 }
 
 int usb_kbd_ready(void) {
@@ -521,6 +610,9 @@ int usb_mouse_init(void) {
         }
     }
     if (usb_mouse_index < 0) return -1;
+    memset(prev_mouse_valid, 0, sizeof(prev_mouse_valid));
+    memset(prev_mouse_buttons, 0, sizeof(prev_mouse_buttons));
+    last_mouse_poll_idx = -1;
     usb_mouse_initialized = 1;
     return 0;
 }
@@ -542,8 +634,48 @@ int usb_mouse_get_report(hid_mouse_report_t *report) {
     if (!pit_deadline_reached(poll_deadline)) return -1;
     poll_deadline = pit_deadline_after_ms(10);
 
-    if (hid_get_mouse_report(usb_mouse_index, report) < 0) return -1;
-    return 0;
+    if (hid_count <= 0) return -1;
+
+    hid_mouse_report_t fallback;
+    int have_fallback = 0;
+    int fallback_idx = -1;
+
+    for (int off = 1; off <= hid_count; off++) {
+        int idx = (last_mouse_poll_idx + off) % hid_count;
+        if (idx < 0) idx += hid_count;
+        if (!hid_devices[idx].active || hid_devices[idx].type != HID_MOUSE)
+            continue;
+        hid_mouse_report_t cand;
+        if (hid_get_mouse_report(idx, &cand) < 0) continue;
+
+        int moved = !prev_mouse_valid[idx] ||
+                    cand.dz != 0 ||
+                    cand.buttons != prev_mouse_buttons[idx] ||
+                    (cand.is_abs ? (cand.dx != prev_mouse_x[idx] ||
+                                    cand.dy != prev_mouse_y[idx])
+                                 : (cand.dx != 0 || cand.dy != 0));
+        if (moved) {
+            prev_mouse_valid[idx] = 1;
+            prev_mouse_x[idx] = cand.dx;
+            prev_mouse_y[idx] = cand.dy;
+            prev_mouse_buttons[idx] = cand.buttons;
+            last_mouse_poll_idx = idx;
+            *report = cand;
+            return 0;
+        }
+        if (!have_fallback) {
+            fallback = cand;
+            have_fallback = 1;
+            fallback_idx = idx;
+        }
+    }
+
+    if (have_fallback) {
+        last_mouse_poll_idx = fallback_idx;
+        *report = fallback;
+        return 0;
+    }
+    return -1;
 }
 
 int usb_mouse_ready(void) {

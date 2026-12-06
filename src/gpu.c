@@ -7,6 +7,7 @@
  */
 
 #include "gpu.h"
+#include "drivers/virtio_gpu.h"
 #include "graphics.h"
 #include "string.h"
 #include "core/heap.h"
@@ -49,6 +50,11 @@
 static gpu_device_t g_primary_gpu;
 static gpu_ops_t    g_primary_ops;
 static int          g_gpu_ready = 0;
+
+#define GPU_MAX_DYN_DRIVERS 8
+static gpu_driver_ops_t g_dyn_drivers[GPU_MAX_DYN_DRIVERS];
+static int              g_dyn_used[GPU_MAX_DYN_DRIVERS];
+static char             g_active_drv_name[32] = "builtin-fb";
 
 /* ================================================================
  * I/O 端口辅助函数
@@ -193,10 +199,23 @@ static int bochs_init(gpu_device_t *dev) {
  * ================================================================ */
 
 static int virtio_gpu_init(gpu_device_t *dev) {
-    if (!dev) return -1;
-    /* VirtIO GPU 需要完整的 virtio 传输层实现，当前占位 */
-    (void)dev;
-    return -1;
+    if (!dev || !dev->pci_valid) return -1;
+    if (virtio_gpu_probe_init(&dev->pci_dev) != 0) return -1;
+
+    dev->type = GPU_VIRTIO;
+    dev->fb_width = virtio_gpu_display_width();
+    dev->fb_height = virtio_gpu_display_height();
+    dev->fb_pitch = dev->fb_width * 4U;
+    dev->fb_bpp = 32;
+    dev->capabilities = GPU_CAP_2D_ACCEL | GPU_CAP_DOUBLE_BUF;
+    if (virtio_gpu_has_virgl())
+        dev->capabilities |= GPU_CAP_3D_ACCEL;
+
+    fb_info_t info;
+    if (fb_get_info(&info) == 0)
+        dev->fb_addr = info.addr;
+
+    return 0;
 }
 
 /* ================================================================
@@ -230,7 +249,23 @@ int gpu_init(void) {
 
     pci_device_t dev;
 
-    /* 查找 PCI 显示设备 */
+    /* 查找 PCI 显示设备：优先探测 VirtIO-GPU (0x03/0x00 或 0x03/0x80) */
+    if (pci_find_class(0x03, 0x80, 0xFF, &dev) == 0 &&
+        dev.vendor_id == PCI_VENDOR_VIRTIO &&
+        dev.device_id == PCI_DEVICE_VIRTIO_GPU) {
+        g_primary_gpu.pci_dev   = dev;
+        g_primary_gpu.pci_valid = 1;
+        if (virtio_gpu_init(&g_primary_gpu) == 0) {
+            g_primary_ops.init      = virtio_gpu_init;
+            g_primary_ops.fill_rect = sw_fill_rect;
+            g_primary_ops.copy_rect = sw_copy_rect;
+            g_primary_ops.bitblt    = sw_bitblt;
+            g_primary_ops.flush     = sw_flush;
+            g_gpu_ready = 1;
+            return 0;
+        }
+    }
+
     if (pci_find_class(0x03, 0x00, 0xFF, &dev) == 0) {
         g_primary_gpu.pci_dev   = dev;
         g_primary_gpu.pci_valid = 1;
@@ -310,4 +345,76 @@ void gpu_bitblt(const uint32_t *src, uint64_t src_pitch,
 void gpu_flush(void) {
     if (!g_gpu_ready || !g_primary_ops.flush) return;
     g_primary_ops.flush(&g_primary_gpu);
+}
+
+static void gpu_sync_active_from_table(void) {
+    for (int i = GPU_MAX_DYN_DRIVERS - 1; i >= 0; i--) {
+        if (g_dyn_used[i]) {
+            if (g_dyn_drivers[i].ops.fill_rect) g_primary_ops.fill_rect = g_dyn_drivers[i].ops.fill_rect;
+            if (g_dyn_drivers[i].ops.copy_rect) g_primary_ops.copy_rect = g_dyn_drivers[i].ops.copy_rect;
+            if (g_dyn_drivers[i].ops.bitblt)    g_primary_ops.bitblt    = g_dyn_drivers[i].ops.bitblt;
+            if (g_dyn_drivers[i].ops.flush)     g_primary_ops.flush     = g_dyn_drivers[i].ops.flush;
+            g_primary_gpu.capabilities |= g_dyn_drivers[i].capabilities;
+            for (int k = 0; k < 31 && g_dyn_drivers[i].name[k]; k++) {
+                g_active_drv_name[k] = g_dyn_drivers[i].name[k];
+                g_active_drv_name[k + 1] = '\0';
+            }
+            return;
+        }
+    }
+    g_primary_ops.fill_rect = sw_fill_rect;
+    g_primary_ops.copy_rect = sw_copy_rect;
+    g_primary_ops.bitblt    = sw_bitblt;
+    g_primary_ops.flush     = sw_flush;
+    const char *def = (g_primary_gpu.type == GPU_VIRTIO) ? "virtio-gpu" : "builtin-fb";
+    for (int k = 0; def[k] && k < 31; k++) {
+        g_active_drv_name[k] = def[k];
+        g_active_drv_name[k + 1] = '\0';
+    }
+}
+
+int gpu_register_driver(const gpu_driver_ops_t *drv) {
+    if (!drv || !drv->name[0]) return -1;
+    if (!g_gpu_ready) (void)gpu_init();
+
+    int slot = -1;
+    for (int i = 0; i < GPU_MAX_DYN_DRIVERS; i++) {
+        if (g_dyn_used[i] && strcmp(g_dyn_drivers[i].name, drv->name) == 0) {
+            slot = i;
+            break;
+        }
+        if (!g_dyn_used[i] && slot < 0) slot = i;
+    }
+    if (slot < 0) return -1;
+    if (drv->probe && drv->probe(&g_primary_gpu) != 0) return -1;
+
+    g_dyn_drivers[slot] = *drv;
+    g_dyn_used[slot] = 1;
+    gpu_sync_active_from_table();
+    return 0;
+}
+
+int gpu_unregister_driver(const char *name) {
+    if (!name || !name[0]) return -1;
+    for (int i = 0; i < GPU_MAX_DYN_DRIVERS; i++) {
+        if (g_dyn_used[i] && strcmp(g_dyn_drivers[i].name, name) == 0) {
+            g_dyn_used[i] = 0;
+            memset(&g_dyn_drivers[i], 0, sizeof(g_dyn_drivers[i]));
+            gpu_sync_active_from_table();
+            return 0;
+        }
+    }
+    return -1;
+}
+
+const char *gpu_active_driver_name(void) {
+    return g_active_drv_name;
+}
+
+int gpu_driver_count(void) {
+    int c = 0;
+    for (int i = 0; i < GPU_MAX_DYN_DRIVERS; i++) {
+        if (g_dyn_used[i]) c++;
+    }
+    return c;
 }

@@ -17,6 +17,7 @@
  *   类型  gpu_driver_t  驱动类型
  *         gpu_device_t  结构体 / 类型别名
  *         gpu_ops_t     结构体 / 类型别名
+ *         gpu_driver_ops_t  动态 GPU 驱动描述符
  *   宏    GPU_CAP_2D_ACCEL    2D 硬件加速
  *         GPU_CAP_3D_ACCEL    3D 硬件加速
  *         GPU_CAP_CURSOR      硬件光标
@@ -24,6 +25,10 @@
  *   函数  gpu_init     初始化 GPU 子系统
  *         gpu_primary  获取主 GPU 设备指针
  *         gpu_flush    刷新 GPU 命令队列
+ *         gpu_register_driver    动态注册外部 GPU/DRM 驱动模块
+ *         gpu_unregister_driver  注销外部 GPU 驱动模块
+ *         gpu_active_driver_name 返回当前激活驱动名称
+ *         gpu_driver_count       返回已注册动态驱动数量
  */
 #ifndef HBOS_GPU_H
 #define HBOS_GPU_H
@@ -99,6 +104,14 @@ typedef struct {
     void (*flush)(gpu_device_t *dev);
 } gpu_ops_t;
 
+typedef struct {
+    char name[32];
+    char desc[64];
+    uint32_t capabilities;
+    gpu_ops_t ops;
+    int (*probe)(gpu_device_t *dev);
+} gpu_driver_ops_t;
+
 /* ================================================================
  * 公共 API
  * ================================================================ */
@@ -164,5 +177,17 @@ void gpu_bitblt(const uint32_t *src, uint64_t src_pitch,
  * @brief 刷新 GPU 命令队列
  */
 void gpu_flush(void);
+
+/** @brief 动态注册并激活外部 GPU/DRM 驱动模块（支持 .so/.hko 热加载）。 */
+int gpu_register_driver(const gpu_driver_ops_t *drv);
+
+/** @brief 卸载已注册的外部 GPU 驱动模块。 */
+int gpu_unregister_driver(const char *name);
+
+/** @brief 返回当前激活驱动名称。 */
+const char *gpu_active_driver_name(void);
+
+/** @brief 返回已注册动态驱动数量。 */
+int gpu_driver_count(void);
 
 #endif /* HBOS_GPU_H */

@@ -40,8 +40,8 @@
 #define DRM_CARD_ENCODER_ID    3U
 #define DRM_CARD_PLANE_ID      4U
 
-#define DRM_CARD_MAX_DUMB      8U   /**< 同时存在的 dumb buffer 上限 */
-#define DRM_CARD_MAX_FB        8U   /**< 同时存在的 framebuffer 上限 */
+#define DRM_CARD_MAX_DUMB      2048U /**< 同时存在的 dumb buffer / VirGL 资源上限 */
+#define DRM_CARD_MAX_FB        32U  /**< 同时存在的 framebuffer 上限 */
 #define DRM_CARD_MAX_EVENTS    8U   /**< 未读 DRM 事件上限 */
 #define DRM_CARD_MAX_MODES     4U   /**< connector 暴露的模式数上限 */
 
@@ -103,6 +103,12 @@ int drm_card_is_card_node(const struct vfs_node *node);
  * @return 物理地址；0 表示该 offset 不属于任何在用 dumb buffer。
  */
 uint64_t drm_card_page_phys(const struct vfs_node *node, uint64_t offset);
+
+/** @brief 记录一次用户态 mmap 引用，防止 GEM_CLOSE 时提前释放仍映射中的页。 */
+void drm_card_mmap_retain(uint64_t offset);
+
+/** @brief 归还一次用户态 mmap 引用；归零且已销毁时释放物理页与句柄槽位。 */
+void drm_card_mmap_release(uint64_t offset);
 
 /** @return 1 = 有未读 DRM 事件（供 poll 钩子报 POLLIN）；0 = 无。 */
 int drm_card_event_pending(const struct vfs_node *node);

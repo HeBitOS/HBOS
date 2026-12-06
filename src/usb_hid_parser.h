@@ -45,6 +45,8 @@ typedef struct {
      * 否则会把"坐标值"当成"一次移动上千像素"。
      */
     int xy_relative;
+    int32_t x_min, x_max;
+    int32_t y_min, y_max;
 } hid_mouse_layout_t;
 
 #define HID_MAX_MOUSE_LAYOUTS 4

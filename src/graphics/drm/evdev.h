@@ -72,6 +72,11 @@ int evdev_inject_rel(uint32_t dev, uint16_t code, int32_t value);
 /** @brief 注入一个按键边缘（btn 用 BTN_LEFT/BTN_RIGHT/BTN_MIDDLE）。 */
 int evdev_inject_btn(uint32_t dev, uint16_t btn, int32_t value);
 
+/** @brief 原子注入一帧绝对坐标指针事件 (EV_ABS + 滚轮 + 按键 + SYN_REPORT)。 */
+int evdev_inject_abs_frame(uint32_t dev, int32_t abs_x, int32_t abs_y,
+                           int32_t max_x, int32_t max_y,
+                           int32_t wheel, uint32_t buttons);
+
 /** @brief 取设备信息快照；@param out 非 NULL 时写入。 */
 void evdev_info(uint32_t dev, evdev_info_t *out);
 

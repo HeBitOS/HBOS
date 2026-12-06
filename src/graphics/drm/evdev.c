@@ -150,6 +150,8 @@ static void evdev_push_locked(evdev_dev_t *d, const evdev_timeval_t *tv,
     d->count++;
 }
 
+__attribute__((weak)) void linux_compat_epoll_notify(void) { }
+
 static void evdev_push(uint32_t dev, uint16_t type, uint16_t code,
                        int32_t value) {
     if (dev >= EVDEV_MAX_DEVICES) return;
@@ -165,6 +167,33 @@ static void evdev_push(uint32_t dev, uint16_t type, uint16_t code,
     evdev_push_locked(d, &tv, type, code, value);
     spinlock_release(&g_evdev_lock);
     if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+    linux_compat_epoll_notify();
+}
+
+static int evdev_emit_wheel_buttons_locked(evdev_dev_t *d,
+                                           const evdev_timeval_t *tv,
+                                           int32_t wheel, uint32_t buttons) {
+    uint32_t changed = buttons ^ d->last_buttons;
+    int emitted = 0;
+    if (wheel) {
+        evdev_push_locked(d, tv, EV_REL, REL_WHEEL, wheel);
+        evdev_push_locked(d, tv, EV_REL, REL_WHEEL_HI_RES, wheel * 120);
+        emitted = 1;
+    }
+    if (changed & 1U) {
+        evdev_push_locked(d, tv, EV_KEY, BTN_LEFT, (buttons & 1U) ? 1 : 0);
+        emitted = 1;
+    }
+    if (changed & 2U) {
+        evdev_push_locked(d, tv, EV_KEY, BTN_RIGHT, (buttons & 2U) ? 1 : 0);
+        emitted = 1;
+    }
+    if (changed & 4U) {
+        evdev_push_locked(d, tv, EV_KEY, BTN_MIDDLE, (buttons & 4U) ? 1 : 0);
+        emitted = 1;
+    }
+    d->last_buttons = buttons;
+    return emitted;
 }
 
 int evdev_inject_mouse_frame(uint32_t dev, int32_t dx, int32_t dy,
@@ -180,33 +209,50 @@ int evdev_inject_mouse_frame(uint32_t dev, int32_t dx, int32_t dy,
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
     spinlock_acquire(&g_evdev_lock);
 
-    uint32_t changed = buttons ^ d->last_buttons;
     int emitted = 0;
     if (dx) { evdev_push_locked(d, &tv, EV_REL, REL_X, dx); emitted = 1; }
     if (dy) { evdev_push_locked(d, &tv, EV_REL, REL_Y, dy); emitted = 1; }
-    if (wheel) {
-        evdev_push_locked(d, &tv, EV_REL, REL_WHEEL, wheel);
-        evdev_push_locked(d, &tv, EV_REL, REL_WHEEL_HI_RES, wheel * 120);
-        emitted = 1;
-    }
-    if (changed & 1U) {
-        evdev_push_locked(d, &tv, EV_KEY, BTN_LEFT, (buttons & 1U) ? 1 : 0);
-        emitted = 1;
-    }
-    if (changed & 2U) {
-        evdev_push_locked(d, &tv, EV_KEY, BTN_RIGHT, (buttons & 2U) ? 1 : 0);
-        emitted = 1;
-    }
-    if (changed & 4U) {
-        evdev_push_locked(d, &tv, EV_KEY, BTN_MIDDLE, (buttons & 4U) ? 1 : 0);
-        emitted = 1;
-    }
-    d->last_buttons = buttons;
+    if (evdev_emit_wheel_buttons_locked(d, &tv, wheel, buttons)) emitted = 1;
     if (emitted)
         evdev_push_locked(d, &tv, EV_SYN, SYN_REPORT, 0);
 
     spinlock_release(&g_evdev_lock);
     if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+    if (emitted) linux_compat_epoll_notify();
+    return 0;
+}
+
+static int32_t evdev_scale_abs_32k(int32_t val, int32_t span) {
+    if (span <= 0) return 0;
+    if (val < 0) val = 0;
+    if (val > span) val = span;
+    return (int32_t)(((int64_t)val * 32767LL + (span / 2)) / (int64_t)span);
+}
+
+int evdev_inject_abs_frame(uint32_t dev, int32_t abs_x, int32_t abs_y,
+                           int32_t max_x, int32_t max_y,
+                           int32_t wheel, uint32_t buttons) {
+    if (dev >= EVDEV_MAX_DEVICES) return -1;
+    evdev_dev_t *d = &g_devs[dev];
+    if (!d->used) return -1;
+
+    evdev_timeval_t tv;
+    evdev_fill_time(&tv);
+
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&g_evdev_lock);
+
+    int32_t sx = evdev_scale_abs_32k(abs_x, max_x);
+    int32_t sy = evdev_scale_abs_32k(abs_y, max_y);
+    evdev_push_locked(d, &tv, EV_ABS, ABS_X, sx);
+    evdev_push_locked(d, &tv, EV_ABS, ABS_Y, sy);
+    (void)evdev_emit_wheel_buttons_locked(d, &tv, wheel, buttons);
+    evdev_push_locked(d, &tv, EV_SYN, SYN_REPORT, 0);
+
+    spinlock_release(&g_evdev_lock);
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+    linux_compat_epoll_notify();
     return 0;
 }
 
@@ -448,6 +494,7 @@ static int evdev_gbit(const evdev_dev_t *d, uint32_t ev, uint8_t *out,
         evdev_bitmap_set(out, len, EV_KEY);
         if (d->is_mouse) {
             evdev_bitmap_set(out, len, EV_REL);
+            evdev_bitmap_set(out, len, EV_ABS);
         } else {
             evdev_bitmap_set(out, len, EV_MSC);
             evdev_bitmap_set(out, len, EV_LED);
@@ -481,7 +528,12 @@ static int evdev_gbit(const evdev_dev_t *d, uint32_t ev, uint8_t *out,
         evdev_bitmap_set(out, len, REL_WHEEL_HI_RES);
         return 0;
     }
-    /* EV_ABS / EV_SW / EV_LED 等：能力位保持全零。 */
+    if (ev == EV_ABS && d->is_mouse) {
+        evdev_bitmap_set(out, len, ABS_X);
+        evdev_bitmap_set(out, len, ABS_Y);
+        return 0;
+    }
+    /* EV_SW / EV_LED 等：能力位保持全零。 */
     return 0;
 }
 
@@ -498,8 +550,14 @@ static int evdev_ioctl(vfs_node_t *node, uint32_t cmd, void *arg) {
     if (nr >= 0x20 && nr < 0x40)
         return evdev_gbit(d, nr - 0x20, (uint8_t *)arg, len);
 
-    if (nr >= 0x40 && nr < 0x80) {   /* EVIOCGABS：本实现没有绝对轴 */
-        evdev_bitmap_zero((uint8_t *)arg, sizeof(evdev_absinfo_t));
+    if (nr >= 0x40 && nr < 0x80) {   /* EVIOCGABS */
+        evdev_absinfo_t *ai = (evdev_absinfo_t *)arg;
+        evdev_bitmap_zero((uint8_t *)ai, sizeof(*ai));
+        if (d->is_mouse && ((nr - 0x40) == ABS_X || (nr - 0x40) == ABS_Y)) {
+            ai->minimum = 0;
+            ai->maximum = 32767;
+            ai->resolution = 1;
+        }
         return 0;
     }
 

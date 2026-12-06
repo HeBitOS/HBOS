@@ -57,9 +57,15 @@ typedef struct {
  */
 typedef struct {
     uint32_t buttons; /**< 按键位图，低位在前（左/右/中 = bit0/1/2） */
-    int dx;           /**< X 位移（已按字段符号性扩展） */
-    int dy;           /**< Y 位移 */
+    int dx;           /**< X 位移（相对鼠标）或绝对坐标 raw X */
+    int dy;           /**< Y 位移（或绝对坐标 raw Y） */
     int dz;           /**< 滚轮（垂直滚轮；无该字段时为 0） */
+    int dev_index;    /**< HID 设备槽位索引（用于区分多鼠标/数位板） */
+    int is_abs;       /**< 1 = 绝对坐标指针（如 usb-tablet / 触摸屏） */
+    int32_t abs_min_x;
+    int32_t abs_max_x;
+    int32_t abs_min_y;
+    int32_t abs_max_y;
 } hid_mouse_report_t;
 
 typedef struct {

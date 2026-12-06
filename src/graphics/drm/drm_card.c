@@ -24,6 +24,7 @@
  */
 
 #include "drm.h"
+#include "../../drivers/virtio_gpu.h"
 
 #include "graphics/graphics.h"
 #include "vfs.h"
@@ -46,7 +47,11 @@ typedef struct {
     uint64_t size;          /**< pitch * height */
     uint64_t phys;          /**< 连续物理基址 */
     uint32_t pages;
-    uint32_t mmapped;       /**< 是否曾被 mmap（无 munmap 钩子，只置位） */
+    uint32_t mmapped;       /**< 是否曾调用过 MAP_DUMB */
+    uint32_t mmap_refs;     /**< 当前存活的 VMA mmap 引用计数 */
+    uint8_t  virgl_res;     /**< 已在 VirtIO-GPU 创建 3D 资源 */
+    uint8_t  ctx_attached;  /**< 已挂载到 VirGL 上下文 1 */
+    uint8_t  destroyed;     /**< 已收到 GEM_CLOSE/DESTROY，等 mmap_refs 归零释放 */
 } drm_dumb_t;
 
 /** framebuffer：dumb buffer 的扫描输出视图。 */
@@ -87,6 +92,7 @@ static struct {
     uint32_t flips;
     uint32_t client_caps;
     uint32_t master;
+    int      virgl_ctx_ready;
     /* 分配表 */
     drm_dumb_t dumb[DRM_CARD_MAX_DUMB];
     drm_fb_t   fbs[DRM_CARD_MAX_FB];
@@ -193,9 +199,17 @@ static uint8_t *g_drm_shadow;
 static uint32_t g_drm_shadow_size;
 
 static void drm_scanout(const drm_fb_t *fb) {
-    if (!g_drm.have_real_fb || !g_drm.fb_addr || !fb) return;
+    if (!fb) return;
     drm_dumb_t *dumb = drm_dumb_find(fb->handle);
-    if (!dumb || !dumb->phys) return;
+    if (!dumb) return;
+    if (dumb->virgl_res && virtio_gpu_has_virgl()) {
+        (void)virtio_gpu_set_scanout(0, dumb->handle, 0, 0,
+                                     fb->width, fb->height);
+        (void)virtio_gpu_flush_2d(dumb->handle, 0, 0,
+                                  fb->width, fb->height);
+        return;
+    }
+    if (!g_drm.have_real_fb || !g_drm.fb_addr || !dumb->phys) return;
 
     uint32_t rows = fb->height < g_drm.height ? fb->height : g_drm.height;
     uint32_t dst_pitch = g_drm.fb_pitch;
@@ -262,17 +276,26 @@ int drm_card_init(void) {
     if (g_drm.ready) return 0;
 
     fb_info_t info;
-    if (fb_get_info(&info) < 0 || !info.addr || info.width == 0 ||
-        info.height == 0)
-        return -1;
-
-    memset(&g_drm, 0, sizeof(g_drm));
-    g_drm.next_handle = 1;
-    g_drm.next_fb_id = 1;
-    /* 面板分辨率取引导器给的真实尺寸；pitch 是硬件行距，不能假定 w*4。 */
-    drm_card_configure((uint32_t)info.width, (uint32_t)info.height,
-                       (uint32_t)info.pitch, info.bpp, info.addr, 1);
-    return 0;
+    if (fb_get_info(&info) == 0 && info.addr && info.width > 0 &&
+        info.height > 0) {
+        memset(&g_drm, 0, sizeof(g_drm));
+        g_drm.next_handle = 1;
+        g_drm.next_fb_id = 1;
+        /* 面板分辨率取引导器给的真实尺寸；pitch 是硬件行距，不能假定 w*4。 */
+        drm_card_configure((uint32_t)info.width, (uint32_t)info.height,
+                           (uint32_t)info.pitch, info.bpp, info.addr, 1);
+        return 0;
+    }
+    if (virtio_gpu_is_ready()) {
+        uint32_t w = virtio_gpu_display_width();
+        uint32_t h = virtio_gpu_display_height();
+        memset(&g_drm, 0, sizeof(g_drm));
+        g_drm.next_handle = 1;
+        g_drm.next_fb_id = 1;
+        drm_card_configure(w, h, w * 4U, 32, NULL, 0);
+        return 0;
+    }
+    return -1;
 }
 
 int drm_card_ready(void) {
@@ -311,6 +334,24 @@ static uint64_t drm_page_phys_for_offset(uint64_t offset) {
 uint64_t drm_card_page_phys(const struct vfs_node *node, uint64_t offset) {
     if (!drm_card_is_card_node(node)) return 0;
     return drm_page_phys_for_offset(offset);
+}
+
+void drm_card_mmap_retain(uint64_t offset) {
+    uint32_t handle = (uint32_t)(offset >> DRM_CARD_DUMB_OFFSET_SHIFT);
+    drm_dumb_t *dumb = drm_dumb_find(handle);
+    if (dumb) dumb->mmap_refs++;
+}
+
+void drm_card_mmap_release(uint64_t offset) {
+    uint32_t handle = (uint32_t)(offset >> DRM_CARD_DUMB_OFFSET_SHIFT);
+    drm_dumb_t *dumb = drm_dumb_find(handle);
+    if (!dumb) return;
+    if (dumb->mmap_refs > 0) dumb->mmap_refs--;
+    if (dumb->destroyed && dumb->mmap_refs == 0) {
+        if (dumb->phys)
+            pmm_free_blocks(dumb->phys, dumb->pages);
+        memset(dumb, 0, sizeof(*dumb));
+    }
 }
 
 void drm_card_status(drm_card_status_t *out) {
@@ -386,15 +427,21 @@ static int drm_dumb_create(const drm_mode_create_dumb_t *req,
     return 0;
 }
 
-/** 释放 dumb buffer；仍被 fb 引用时拒绝（-EBUSY）。 */
+/** 释放 dumb buffer / GEM BO；仍被 fb 引用时拒绝（-EBUSY），仍被 mmap 时延迟到 munmap 释放。 */
 static int drm_dumb_destroy(uint32_t handle) {
     drm_dumb_t *dumb = drm_dumb_find(handle);
-    if (!dumb) return -ENOENT;
+    if (!dumb || dumb->destroyed) return -ENOENT;
     if (drm_fb_find_handle(handle)) return -EBUSY;
 
-    /* 曾被 mmap 的缓冲不立刻 pmm_free_blocks：内核没有 munmap 钩子，无法
-     * 判断用户态是否还在写。宁可泄漏到重启，也不能把还在写的页还回去。 */
-    if (!dumb->mmapped && dumb->phys)
+    if (dumb->virgl_res && virtio_gpu_is_ready()) {
+        (void)virtio_gpu_unref_resource(dumb->handle);
+    }
+
+    if (dumb->mmap_refs > 0) {
+        dumb->destroyed = 1;
+        return 0;
+    }
+    if (dumb->phys)
         pmm_free_blocks(dumb->phys, dumb->pages);
     memset(dumb, 0, sizeof(*dumb));
     return 0;
@@ -404,9 +451,11 @@ static int drm_dumb_destroy(uint32_t handle) {
 
 static int drm_ioctl_version(drm_version_t *v) {
     if (!v) return -EINVAL;
-    static const char name[] = "hive-drm";
+    const char *name = virtio_gpu_is_ready() ? "virtio_gpu" : "hive-drm";
     static const char date[] = "20261114";
-    static const char desc[] = "HBOS single-CRTC KMS (framebuffer passthrough)";
+    const char *desc = virtio_gpu_is_ready()
+        ? "HBOS VirtIO-GPU KMS/Virgl"
+        : "HBOS single-CRTC KMS (framebuffer passthrough)";
 
     uint64_t name_len = strlen(name);
     uint64_t date_len = strlen(date);
@@ -427,8 +476,8 @@ static int drm_ioctl_version(drm_version_t *v) {
         memcpy(v->desc, desc, n);
         v->desc[n] = '\0';
     }
-    v->version_major = 1;
-    v->version_minor = 0;
+    v->version_major = virtio_gpu_is_ready() ? 0 : 1;
+    v->version_minor = virtio_gpu_is_ready() ? 1 : 0;
     v->version_patchlevel = 0;
     v->name_len = name_len;
     v->date_len = date_len;
@@ -577,6 +626,8 @@ static int drm_ioctl_set_crtc(const drm_mode_crtc_t *c) {
     if (c->fb_id == 0) {
         g_drm.crtc_active = 0;
         g_drm.crtc_fb_id = 0;
+        if (virtio_gpu_has_virgl())
+            (void)virtio_gpu_set_scanout(0, 0, 0, 0, 0, 0);
         return 0;
     }
 
@@ -636,13 +687,23 @@ static int drm_ioctl_addfb2(drm_mode_fb_cmd2_t *cmd) {
     if (!dumb) return -ENOENT;
     if (cmd->width == 0 || cmd->height == 0) return -EINVAL;
     if (cmd->width > dumb->width || cmd->height > dumb->height) return -EINVAL;
-    if (cmd->pitches[0] && cmd->pitches[0] != dumb->pitch) return -EINVAL;
+    if (cmd->pitches[0]) {
+        if (dumb->virgl_res) {
+            if (cmd->pitches[0] < cmd->width * 4U) return -EINVAL;
+        } else if (cmd->pitches[0] != dumb->pitch) {
+            return -EINVAL;
+        }
+    }
     if (cmd->offsets[0] != 0) return -EINVAL;
 
     switch (cmd->pixel_format) {
         case DRM_FORMAT_XRGB8888:
         case DRM_FORMAT_ARGB8888:
             if (dumb->bpp != 32) return -EINVAL;
+            break;
+        case 0x34324258U: /* DRM_FORMAT_XBGR8888 */
+        case 0x34324241U: /* DRM_FORMAT_ABGR8888 */
+            if (!dumb->virgl_res || dumb->bpp != 32) return -EINVAL;
             break;
         case DRM_FORMAT_RGB565:
             if (dumb->bpp != 16) return -EINVAL;
@@ -727,6 +788,165 @@ static int drm_ioctl_wait_vblank(drm_wait_vblank_t *v) {
     return 0;
 }
 
+static int drm_ioctl_prime_handle_to_fd(drm_prime_handle_t *req) {
+    if (!req) return -EINVAL;
+    drm_dumb_t *d = drm_dumb_find(req->handle);
+    if (!d) return -ENOENT;
+    /* Export handle as synthetic PRIME fd encoding (0x7000 | handle) */
+    req->fd = (int32_t)(0x7000U + d->handle);
+    return 0;
+}
+
+static int drm_ioctl_prime_fd_to_handle(drm_prime_handle_t *req) {
+    if (!req || req->fd < 0x7000) return -EINVAL;
+    uint32_t h = (uint32_t)(req->fd - 0x7000);
+    drm_dumb_t *d = drm_dumb_find(h);
+    if (!d) return -ENOENT;
+    req->handle = d->handle;
+    return 0;
+}
+
+static int drm_ensure_virgl_ctx(void) {
+    if (!virtio_gpu_has_virgl()) return -ENODEV;
+    if (!g_drm.virgl_ctx_ready) {
+        if (virtio_gpu_ctx_create(1U, "hbos-virgl") != 0) return -EIO;
+        g_drm.virgl_ctx_ready = 1;
+    }
+    return 0;
+}
+
+static int drm_ioctl_virtgpu_dispatch(uint32_t nr, void *arg) {
+    if (!virtio_gpu_is_ready()) return -ENODEV;
+    if (!arg) return -EINVAL;
+    switch (nr) {
+        case 0x43: { /* VIRTGPU_GETPARAM (p->value 是用户态 uint64_t* 指针) */
+            drm_virtgpu_getparam_t *p = (drm_virtgpu_getparam_t *)arg;
+            if (!p->value) return -EFAULT;
+            uint64_t val = 0ULL;
+            int virgl = virtio_gpu_has_virgl();
+            switch (p->param) {
+                case VIRTGPU_PARAM_3D_FEATURES:
+                case VIRTGPU_PARAM_CAPSET_QUERY_FIX:
+                case VIRTGPU_PARAM_CONTEXT_INIT:
+                    val = virgl ? 1ULL : 0ULL;
+                    break;
+                case VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs:
+                    val = virgl ? ((1ULL << 1) | (1ULL << 2)) : 0ULL;
+                    break;
+                default:
+                    val = 0ULL;
+                    break;
+            }
+            *(uint64_t *)(uintptr_t)p->value = val;
+            return 0;
+        }
+        case 0x49: { /* VIRTGPU_GET_CAPS */
+            drm_virtgpu_get_caps_t *c = (drm_virtgpu_get_caps_t *)arg;
+            if (!c->addr || c->size == 0) return -EINVAL;
+            return virtio_gpu_get_capset(c->cap_set_id, c->cap_set_ver,
+                                         (void *)(uintptr_t)c->addr, c->size) == 0 ? 0 : -EIO;
+        }
+        case 0x4A: /* VIRTGPU_RESOURCE_CREATE_BLOB (未开启) */
+            return -ENOTTY;
+        case 0x4B: { /* VIRTGPU_CONTEXT_INIT */
+            return drm_ensure_virgl_ctx();
+        }
+        case 0x41: { /* VIRTGPU_MAP */
+            drm_virtgpu_map_t *m = (drm_virtgpu_map_t *)arg;
+            drm_dumb_t *d = drm_dumb_find(m->handle);
+            if (!d || d->destroyed) return -ENOENT;
+            m->offset = ((uint64_t)d->handle) << DRM_CARD_DUMB_OFFSET_SHIFT;
+            return 0;
+        }
+        case 0x44: { /* VIRTGPU_RESOURCE_CREATE */
+            drm_virtgpu_resource_create_t *rc = (drm_virtgpu_resource_create_t *)arg;
+            /* 支持 VirGL 1D buffer (height<=1 & large width) 与 2D/3D 纹理 */
+            uint32_t eff_w = rc->width ? rc->width : 1U;
+            uint32_t eff_h = rc->height ? rc->height : 1U;
+            uint32_t eff_bpp = 32U;
+            uint64_t min_bytes = (uint64_t)eff_w * (uint64_t)eff_h * 4ULL;
+            if ((rc->target == 0 && eff_h == 1U && rc->size > 0) ||
+                ((uint64_t)rc->size > min_bytes)) {
+                uint64_t want = (uint64_t)rc->size > min_bytes ? (uint64_t)rc->size : min_bytes;
+                eff_w = 1024U;
+                eff_h = (uint32_t)((want + 4095ULL) / 4096ULL);
+                if (!eff_h) eff_h = 1U;
+            }
+            drm_mode_create_dumb_t dreq = {
+                .width = eff_w,
+                .height = eff_h,
+                .bpp = eff_bpp,
+                .flags = 0
+            };
+            drm_mode_create_dumb_t dout;
+            int r = drm_dumb_create(&dreq, &dout);
+            if (r != 0) return r;
+            drm_dumb_t *d = drm_dumb_find(dout.handle);
+            if (d && virtio_gpu_has_virgl() && drm_ensure_virgl_ctx() == 0) {
+                virtio_gpu_resource_create_3d_t p3d;
+                memset(&p3d, 0, sizeof(p3d));
+                p3d.hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D;
+                p3d.resource_id = dout.handle;
+                p3d.target = rc->target;
+                p3d.format = rc->format ? rc->format : 1U;
+                p3d.bind = rc->bind;
+                p3d.width = rc->width ? rc->width : 1U;
+                p3d.height = rc->height ? rc->height : 1U;
+                p3d.depth = rc->depth ? rc->depth : 1U;
+                p3d.array_size = rc->array_size ? rc->array_size : 1U;
+                p3d.last_level = rc->last_level;
+                p3d.nr_samples = rc->nr_samples;
+                p3d.flags = rc->flags;
+                if (virtio_gpu_create_3d(&p3d) == 0 &&
+                    virtio_gpu_attach_backing(dout.handle, d->phys, (uint32_t)d->size) == 0 &&
+                    virtio_gpu_ctx_attach_resource(1U, dout.handle) == 0) {
+                    d->virgl_res = 1;
+                    d->ctx_attached = 1;
+                }
+            }
+            rc->bo_handle = dout.handle;
+            rc->res_handle = dout.handle;
+            if (!rc->size) rc->size = (uint32_t)dout.size;
+            if (!rc->stride) rc->stride = dout.pitch;
+            return 0;
+        }
+        case 0x45: { /* VIRTGPU_RESOURCE_INFO */
+            drm_virtgpu_resource_info_t *ri = (drm_virtgpu_resource_info_t *)arg;
+            drm_dumb_t *d = drm_dumb_find(ri->bo_handle);
+            if (!d || d->destroyed) return -ENOENT;
+            ri->res_handle = d->handle;
+            ri->size = (uint32_t)d->size;
+            ri->blob_mem = 0;
+            return 0;
+        }
+        case 0x42: { /* VIRTGPU_EXECBUFFER */
+            drm_virtgpu_execbuffer_t *eb = (drm_virtgpu_execbuffer_t *)arg;
+            if (!virtio_gpu_has_virgl()) return -ENODEV;
+            if (!eb->command || eb->size == 0) return -EINVAL;
+            if (drm_ensure_virgl_ctx() != 0) return -EIO;
+            eb->fence_fd = -1;
+            return virtio_gpu_submit_3d(1U, (const void *)(uintptr_t)eb->command, eb->size) == 0 ? 0 : -EIO;
+        }
+        case 0x46: /* VIRTGPU_TRANSFER_FROM_HOST */
+        case 0x47: { /* VIRTGPU_TRANSFER_TO_HOST */
+            drm_virtgpu_3d_transfer_t *tr = (drm_virtgpu_3d_transfer_t *)arg;
+            if (!virtio_gpu_has_virgl()) return -ENODEV;
+            if (drm_ensure_virgl_ctx() != 0) return -EIO;
+            return virtio_gpu_transfer_3d(nr == 0x47 ? 1 : 0, 1U, tr->bo_handle,
+                                          tr->box.x, tr->box.y, tr->box.z,
+                                          tr->box.w ? tr->box.w : 1U,
+                                          tr->box.h ? tr->box.h : 1U,
+                                          tr->box.d ? tr->box.d : 1U,
+                                          tr->offset, tr->level,
+                                          tr->stride, tr->layer_stride) == 0 ? 0 : -EIO;
+        }
+        case 0x48: /* VIRTGPU_WAIT */
+            return 0;
+        default:
+            return -ENOTTY;
+    }
+}
+
 static int drm_card_ioctl(vfs_node_t *node, uint32_t cmd, void *arg) {
     (void)node;
     if (!g_drm.ready) return -ENODEV;
@@ -736,6 +956,20 @@ static int drm_card_ioctl(vfs_node_t *node, uint32_t cmd, void *arg) {
         case 0x00: return drm_ioctl_version((drm_version_t *)arg);
         case 0x0c: return drm_ioctl_get_cap((drm_get_cap_t *)arg);
         case 0x0d: return drm_ioctl_set_client_cap((const drm_get_cap_t *)arg);
+        case 0x2d: return drm_ioctl_prime_handle_to_fd((drm_prime_handle_t *)arg);
+        case 0x2e: return drm_ioctl_prime_fd_to_handle((drm_prime_handle_t *)arg);
+        case 0x41:
+        case 0x42:
+        case 0x43:
+        case 0x44:
+        case 0x45:
+        case 0x46:
+        case 0x47:
+        case 0x48:
+        case 0x49:
+        case 0x4A:
+        case 0x4B:
+            return drm_ioctl_virtgpu_dispatch(DRM_CMD_NR(cmd), arg);
         case 0x1e: g_drm.master = 1; return 0;    /* SET_MASTER */
         case 0x1f: g_drm.master = 0; return 0;    /* DROP_MASTER */
         case 0x3a: return drm_ioctl_wait_vblank((drm_wait_vblank_t *)arg);

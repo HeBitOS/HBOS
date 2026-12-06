@@ -158,6 +158,8 @@ typedef struct {
     uint16_t wheel_bit, wheel_bits; int wheel_signed;
     uint16_t buttons_bit, buttons_count;
     int      xy_relative;    /* Input item 的 RELATIVE 位：1 = 相对位移（真鼠标） */
+    int32_t  x_min, x_max;
+    int32_t  y_min, y_max;
 } hid_parser_report_t;
 
 /**
@@ -300,9 +302,10 @@ static void hid_parser_note_field(hid_parser_report_t *a, uint32_t page,
                                   uint32_t flags)
 {
     int is_signed = g->logical_min < 0;
+    int axis_rel = (flags & 0x04u) != 0;
     /* HID Input item 的 bit2 = RELATIVE：相对鼠标为 1，绝对设备为 0
      * （drivers/hid/hid-input.c 用 HID_MAIN_ITEM_RELATIVE 走 map_rel）。 */
-    if (flags & 0x04u) a->xy_relative = 1;
+    if (axis_rel) a->xy_relative = 1;
 
     if (page == HID_USAGE_PAGE_GENERIC_DESKTOP) {
         if (usage == HID_USAGE_GD_X && !a->has_x && g->report_size > 0) {
@@ -310,11 +313,17 @@ static void hid_parser_note_field(hid_parser_report_t *a, uint32_t page,
             a->x_bit = (uint16_t)bit;
             a->x_bits = (uint16_t)g->report_size;
             a->x_signed = is_signed;
+            a->x_min = g->logical_min;
+            a->x_max = (g->logical_max > g->logical_min) ? g->logical_max
+                                                         : (axis_rel ? 0 : 32767);
         } else if (usage == HID_USAGE_GD_Y && !a->has_y && g->report_size > 0) {
             a->has_y = 1;
             a->y_bit = (uint16_t)bit;
             a->y_bits = (uint16_t)g->report_size;
             a->y_signed = is_signed;
+            a->y_min = g->logical_min;
+            a->y_max = (g->logical_max > g->logical_min) ? g->logical_max
+                                                         : (axis_rel ? 0 : 32767);
         } else if (usage == HID_USAGE_GD_WHEEL && !a->has_wheel && g->report_size > 0) {
             /* 只认 Generic Desktop 页的 Wheel(0x38)。Consumer 页的 AC Pan
              * (0x0238) 是水平滚轮，语义不同，必须忽略——否则真机上横向
@@ -524,6 +533,10 @@ int hid_parse_mouse_layouts(const uint8_t *desc, uint32_t desc_len,
         L->buttons_bit = acc[i].buttons_bit;
         L->buttons_count = acc[i].buttons_count;
         L->xy_relative = acc[i].xy_relative;
+        L->x_min = acc[i].x_min;
+        L->x_max = acc[i].x_max;
+        L->y_min = acc[i].y_min;
+        L->y_max = acc[i].y_max;
     }
     return n;
 }

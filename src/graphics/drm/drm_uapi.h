@@ -333,6 +333,123 @@ typedef struct {
 #define DRM_IOCTL_MODE_ATOMIC           DRM_IOWR(0xBC, drm_mode_atomic_t)
 #define DRM_IOCTL_MODE_GETFB2           DRM_IOWR(0xCE, drm_mode_fb_cmd2_t)
 
+/* PRIME DMA-BUF 导入/导出 */
+typedef struct {
+    uint32_t handle;
+    uint32_t flags;
+    int32_t  fd;
+} drm_prime_handle_t;
+
+#define DRM_IOCTL_PRIME_HANDLE_TO_FD    DRM_IOWR(0x2d, drm_prime_handle_t)
+#define DRM_IOCTL_PRIME_FD_TO_HANDLE    DRM_IOWR(0x2e, drm_prime_handle_t)
+
+/* VirtIO-GPU DRM UAPI (command base DRM_COMMAND_BASE = 0x40, 按 Linux virtgpu_drm.h 精确布局) */
+#define VIRTGPU_PARAM_3D_FEATURES         1
+#define VIRTGPU_PARAM_CAPSET_QUERY_FIX    2
+#define VIRTGPU_PARAM_RESOURCE_BLOB       3
+#define VIRTGPU_PARAM_HOST_VISIBLE        4
+#define VIRTGPU_PARAM_CROSS_DEVICE        5
+#define VIRTGPU_PARAM_CONTEXT_INIT        6
+#define VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs 7
+
+typedef struct {
+    uint64_t offset;
+    uint32_t handle;
+    uint32_t pad;
+} drm_virtgpu_map_t;
+
+typedef struct {
+    uint32_t flags;
+    uint32_t size;
+    uint64_t command;
+    uint64_t bo_handles;
+    uint32_t num_bo_handles;
+    int32_t  fence_fd;
+    uint32_t ring_idx;
+    uint32_t syncobj_stride;
+    uint32_t num_in_syncobjs;
+    uint32_t num_out_syncobjs;
+    uint64_t in_syncobjs;
+    uint64_t out_syncobjs;
+} drm_virtgpu_execbuffer_t;
+
+typedef struct {
+    uint64_t param;
+    uint64_t value;
+} drm_virtgpu_getparam_t;
+
+typedef struct {
+    uint32_t target;
+    uint32_t format;
+    uint32_t bind;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t array_size;
+    uint32_t last_level;
+    uint32_t nr_samples;
+    uint32_t flags;
+    uint32_t bo_handle;
+    uint32_t res_handle;
+    uint32_t size;
+    uint32_t stride;
+} drm_virtgpu_resource_create_t;
+
+typedef struct {
+    uint32_t bo_handle;
+    uint32_t res_handle;
+    uint32_t size;
+    uint32_t blob_mem;
+} drm_virtgpu_resource_info_t;
+
+typedef struct {
+    uint32_t x, y, z, w, h, d;
+} drm_virtgpu_3d_box_t;
+
+typedef struct {
+    uint32_t bo_handle;
+    drm_virtgpu_3d_box_t box;
+    uint32_t level;
+    uint32_t offset;
+    uint32_t stride;
+    uint32_t layer_stride;
+} drm_virtgpu_3d_transfer_t;
+
+typedef struct {
+    uint32_t handle;
+    uint32_t flags;
+} drm_virtgpu_3d_wait_t;
+
+typedef struct {
+    uint32_t cap_set_id;
+    uint32_t cap_set_ver;
+    uint64_t addr;
+    uint32_t size;
+    uint32_t pad;
+} drm_virtgpu_get_caps_t;
+
+typedef struct {
+    uint64_t param;
+    uint64_t value;
+} drm_virtgpu_context_set_param_t;
+
+typedef struct {
+    uint32_t num_params;
+    uint32_t pad;
+    uint64_t ctx_set_params;
+} drm_virtgpu_context_init_t;
+
+#define DRM_IOCTL_VIRTGPU_MAP                 DRM_IOWR(0x41, drm_virtgpu_map_t)
+#define DRM_IOCTL_VIRTGPU_EXECBUFFER          DRM_IOWR(0x42, drm_virtgpu_execbuffer_t)
+#define DRM_IOCTL_VIRTGPU_GETPARAM            DRM_IOWR(0x43, drm_virtgpu_getparam_t)
+#define DRM_IOCTL_VIRTGPU_RESOURCE_CREATE     DRM_IOWR(0x44, drm_virtgpu_resource_create_t)
+#define DRM_IOCTL_VIRTGPU_RESOURCE_INFO       DRM_IOWR(0x45, drm_virtgpu_resource_info_t)
+#define DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST  DRM_IOWR(0x46, drm_virtgpu_3d_transfer_t)
+#define DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST    DRM_IOWR(0x47, drm_virtgpu_3d_transfer_t)
+#define DRM_IOCTL_VIRTGPU_WAIT                DRM_IOWR(0x48, drm_virtgpu_3d_wait_t)
+#define DRM_IOCTL_VIRTGPU_GET_CAPS            DRM_IOWR(0x49, drm_virtgpu_get_caps_t)
+#define DRM_IOCTL_VIRTGPU_CONTEXT_INIT        DRM_IOWR(0x4b, drm_virtgpu_context_init_t)
+
 /* ═══ 常量与标志 ════════════════════════════════════════════════════ */
 
 /* GET_CAP 能力号 */
