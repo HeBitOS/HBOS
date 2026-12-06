@@ -345,7 +345,18 @@ static void surf_frame(struct wl_client *c, struct wl_resource *r, uint32_t id) 
     struct fb_surface *s = wl_resource_get_user_data(r);
     struct wl_resource *cb = wl_resource_create(c, &wl_callback_interface, 1, id);
     wl_resource_set_implementation(cb, NULL, NULL, cb_destroy_nop);
-    if (s) s->frame_cb = cb;
+    if (!s) return;
+    /* 协议允许客户端对同一 surface 连续请求多次 wl_surface.frame；每个 callback
+     * 都必须在下一帧被 done，否则客户端会永久等待。这里直接复用 s->frame_cb 单槽
+     * 会把前一个 callback 覆盖掉（既不 done 也不 destroy），KWin 一旦这样做就再也
+     * 不再提交帧 —— 实测表现为 "HBOS_WL_FB_FRAME count=1" 之后画面永久冻结。
+     * 由于本合成器是"提交即完成"的即时模型，新到的 frame 请求立刻 done 即可。 */
+    if (s->frame_cb) {
+        wl_callback_send_done(s->frame_cb, now_ms());
+        wl_resource_destroy(s->frame_cb);
+        s->frame_cb = NULL;
+    }
+    s->frame_cb = cb;
 }
 static void surf_set_opaque(struct wl_client *c, struct wl_resource *r, struct wl_resource *reg) {
     (void)c; (void)r; (void)reg;

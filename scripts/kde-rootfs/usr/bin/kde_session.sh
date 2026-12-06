@@ -19,7 +19,14 @@ export MALLOC_ARENA_MAX=2
 export MALLOC_TRIM_THRESHOLD_=65536
 export JAVA_HOME=/usr/lib/jvm/java-25-openjdk
 export HMCL_JAVA_HOME=/usr/lib/jvm/java-25-openjdk
-export DISPLAY=${DISPLAY:-:0}
+# 只有 Xwayland 真的监听 /tmp/.X11-unix/X0 时才导出 DISPLAY。
+# 否则 Mesa EGL 会选中 X11/DRI2 平台并报 "egl: failed to create dri2 screen"，
+# 导致 SDL/GLFW 拿不到 GL 上下文（MC 26.3 报 Could not initialize EGL）。
+if [ -S /tmp/.X11-unix/X0 ]; then
+    export DISPLAY=${DISPLAY:-:0}
+else
+    unset DISPLAY
+fi
 /usr/bin/mkdir -p /tmp/home/Desktop /tmp/home/.config /var/cache/hbos/qmlcache
 printf 'XDG_DESKTOP_DIR="/tmp/home/Desktop"\n' > /tmp/home/.config/user-dirs.dirs
 ln -sfn /opt/minecraft/8888 /tmp/home/8888 2>/dev/null || true
