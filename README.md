@@ -144,6 +144,32 @@ first; shells additionally need pty and job control.
   to get a full guest backtrace, and `--enable-logging=stderr` to surface the
   FATAL message on the serial console.
 
+## Current Status & Launching Minecraft 26.3
+
+### Where things stand
+* **Kernel & Linux ABI**: Physical RAM accounting fixed (ignores the `[3G, 4G)` PCI MMIO hole), `O_TMPFILE` returns `-EOPNOTSUPP`, `task_kill(pid, 0)` alive-check fixed, `%zu` stdio format support added, HPT package manager offline/cached search fixed, and `/tmp` now routes directly to real `tmpfs` (instead of the old `shm_names[]` overlay) so `ls` / `getdents64` / KIO see files in `/tmp/home/Desktop`.
+* **KDE Plasma 6 + Chromium**: `Xwayland` crash loop removed, `kwin_wayland` + `hbos_wl_fb` + `Konsole` + `plasmashell` (wallpaper + panel) + `Chromium` run under `-m 4096 -smp 4 -enable-kvm`. Desktop icon rendering and startup latency optimization are still being tuned.
+* **Minecraft 26.3 (Fabulously Optimized)**: Boots under OpenJDK 25 + Fabric + Wayland (`SDL_VIDEODRIVER=wayland`) to the Title Screen; in-world FPS benchmarking is in progress.
+
+### How to launch Minecraft 26.3
+1. Boot the KDE disk image with KVM and at least 4 GiB RAM (`4096` MB):
+   ```bash
+   # Software rendering (llvmpipe)
+   make run-kde KDE_MEM=4096 KDE_SMP=4
+
+   # VirGL 3D hardware acceleration (when host OpenGL / /dev/dri/renderD128 is available)
+   make run-kde-gl KDE_MEM=4096 KDE_SMP=4
+   ```
+   Press `Enter` (`[H / G / Enter]`) at the HBOS boot menu to launch the graphical session.
+2. Once inside KDE:
+   * Click the **Minecraft 26.3** desktop shortcut (`/tmp/home/Desktop/minecraft-26.3.desktop`), **or**
+   * Run directly inside **Konsole**:
+     ```bash
+     /usr/bin/minecraft-26.3-direct
+     ```
+   * Or touch `/etc/hbos-launch-mc` before booting to auto-launch Minecraft on session start (logs to `/var/cache/hbos/mc-26.3.log`).
+   * `minecraft-26.3-direct` auto-selects `GALLIUM_DRIVER=virpipe` if VirtIO-GPU (`0x1050` + `/dev/dri/renderD128`) is present, otherwise falls back to `llvmpipe`.
+
 ## Troubleshooting
 
 * `ls -l` is not supported by the HBOS shell — use plain `ls`.

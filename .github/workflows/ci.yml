@@ -26,7 +26,7 @@ jobs:
       - name: Install host toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential python3 exfatprogs
+          sudo apt-get install -y build-essential python3 exfatprogs e2fsprogs
 
       - name: Run host test suite
         run: make test
@@ -50,14 +50,18 @@ jobs:
             python3 python3-pil python3-jsonschema python3-jinja2 python3-yaml \
             cmake llvm autoconf automake pkg-config
 
-      - name: Build
-        run: make -j"$(nproc)" bios-iso
+      - name: Build BIOS and Hybrid ISO
+        run: make -j"$(nproc)" bios-iso hybrid-iso nogui-bios build/modules/hkernel_sample.hko
 
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
           name: hbos-bios-iso
-          path: build/hbos-bios*.iso
+          path: |
+            build/hbos-bios*.iso
+            build/hbos-hybrid*.iso
+            build-nogui/hbos-bios*.iso
+            build/modules/hkernel_sample.hko
           if-no-files-found: error
 
   # QEMU 集成：Wayland 协议层 + 真实鼠标移动。

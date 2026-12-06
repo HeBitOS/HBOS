@@ -43,7 +43,7 @@ done
 "$CC" -O2 -Wall -Wextra -I"$ROOT/src" -I"$ROOT/tests/host" \
     -include "$ROOT/tests/host/hbos_shim.h" \
     "$ROOT/tests/host/test_ext4_read.c" "$ROOT/src/ext2.c" \
-    "$ROOT/src/lib/ext4_extent.c" \
+    "$ROOT/src/lib/ext4_extent.c" "$ROOT/src/lib/crc32c.c" \
     "$ROOT/tests/host/host_fs_backend.c" "$ROOT/tests/host/hbos_string_wrap.c" \
     -o "$TMP/test_ext4_read"
 

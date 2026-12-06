@@ -391,6 +391,33 @@ HBOS 正在建设轻量级 Linux ABI 兼容层，长期目标是在不修改上�
 > 注：于0.2 beta1 pre2 kde.1我们实现了大部分linux程序的兼容，详情请见最新版本
 ---
 
+## 当前进度与如何打开 Minecraft 26.3
+
+### 现在做到哪里
+- **内核与兼容层**：已修复 `pmm.c` 物理内存统计（不再因 `[3G, 4G)` PCI 空洞虚高）、`O_TMPFILE` 返回 `-EOPNOTSUPP`、`task_kill(pid, 0)` 存活判定、`libc/stdio` `%zu` 长度修饰符、HPT 在线/缓存搜索卡死，以及移除 `linux_compat.c` 对 `/tmp` 普通文件的内存槽劫持（改由真实 `tmpfs` 挂载直接承载，使 `ls`/`getdents64`/KIO 可见 `/tmp/home/Desktop` 下文件）。
+- **KDE Plasma 6 与 Chromium**：已移除默认 `Xwayland` 重复崩溃循环；`kwin_wayland` + `hbos_wl_fb` + `Konsole` + `plasmashell`（壁纸/底栏）+ `Chromium`（可加载网页）已在 `-m 4096 -smp 4 -enable-kvm` 下跑通；目前正继续收尾 **KDE 桌面图标渲染与开机提速**。
+- **Minecraft 26.3 (Fabulously Optimized)**：已能在 OpenJDK 25 + Fabric + Wayland (`SDL_VIDEODRIVER=wayland`) 下启动至游戏主界面（Title Screen）；进单人世界后的实测帧率采样仍在推进中。
+- **关于系统安装器 (`install`)**：内核内建命令 `hbos-install` 与 HIVE 桌面自带安装器（`src/installer_core.c`）确实会真实分区、格式化（`ext4`/`xfs`/`ext2`/`fat32`）、写 GRUB、拷内核并生成 `/etc/*` 配置；但 KDE 桌面里的 `/usr/bin/hbos-install-gui` 目前只用 `kdialog` 收集参数后在 Konsole 打印一条 `hbos-install --auto ...` 提示，尚未自动触发内核端写盘。其 `--profile` 里的 `kde`/`hive`/`gnome`/`nogui` 仅写入 `/etc/hbos-profile`，当前启动流程不会读取该文件（`gnome` 选项为占位配置，rootfs 无 GNOME Shell）。
+
+### 怎么打开 Minecraft 26.3
+1. **在宿主机启动 KDE 磁盘镜像**（建议至少 `4096` MB 内存与 KVM 4 核）：
+   ```bash
+   # 软件渲染（llvmpipe）
+   make run-kde KDE_MEM=4096 KDE_SMP=4
+
+   # VirGL 3D 硬件加速（需宿主机 QEMU 支持 virtio-vga-gl 与 OpenGL 渲染节点）
+   make run-kde-gl KDE_MEM=4096 KDE_SMP=4
+   ```
+   在 HBOS 启动菜单直接按 `Enter`（选 `HIVE 桌面` 入口）即可拉起 KDE 会话。
+2. **进入 KDE 后启动 MC 26.3**：
+   - 点击桌面上的 **Minecraft 26.3** 快捷方式（`/tmp/home/Desktop/minecraft-26.3.desktop`）；或
+   - 在 **Konsole** 终端直接执行：
+     ```bash
+     /usr/bin/minecraft-26.3-direct
+     ```
+   - 如需开机自动启动（测试用），可在系统内执行 `touch /etc/hbos-launch-mc`，下次进 KDE 会自动拉起游戏（日志写至 `/var/cache/hbos/mc-26.3.log`）。
+   - 启动脚本会自动检测 VirtIO-GPU（PCI `0x1050` 且存在 `/dev/dri/renderD128`）并启用 `GALLIUM_DRIVER=virpipe`，否则自动回退到 `llvmpipe`。
+
 ## 当前限制
 
 - 项目 ABI、文件格式和桌面接口仍可能在 beta 阶段变化。

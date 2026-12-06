@@ -29,6 +29,13 @@ static int mem_rd(void *ctx, uint64_t lba, void *buf) {
     return 0;
 }
 
+static int mem_wr(void *ctx, uint64_t lba, const void *buf) {
+    (void)ctx;
+    if (lba >= IMG_LBAS) return -1;
+    memcpy(g_img + (size_t)lba * SEC, buf, SEC);
+    return 0;
+}
+
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
@@ -175,6 +182,32 @@ int main(void) {
     n = partition_parse(mem_rd, NULL, p, PART_MAX_ENTRIES);
     CHECK(n == 1);
     CHECK(p[0].type == 0xEE);
+
+    printf("[PART] partition_make_auto_layout + partition_write_gpt 往返\n");
+    memset(g_img, 0, sizeof(g_img));
+    partition_plan_entry_t plan[8];
+    int pn = partition_make_auto_layout(PART_SCHEME_GPT, IMG_LBAS, "ext4", 8, 1, 0, 1, plan, 8);
+    CHECK(pn >= 2);
+    CHECK(partition_write_gpt((partition_write_fn)mem_wr, NULL, IMG_LBAS, plan, pn) == 0);
+    n = partition_parse(mem_rd, NULL, p, PART_MAX_ENTRIES);
+    CHECK(n == pn);
+    CHECK(p[0].type == PART_TYPE_BIOS_BOOT);
+
+    printf("[PART] partition_write_mbr 5分区(主+扩展EBR) 往返\n");
+    memset(g_img, 0, sizeof(g_img));
+    partition_plan_entry_t mplan[5];
+    memset(mplan, 0, sizeof(mplan));
+    for (int i = 0; i < 5; i++) {
+        mplan[i].start_lba = 2048u + (uint64_t)i * 4096u;
+        mplan[i].sectors = 2048u;
+        mplan[i].type = (i == 4) ? PART_TYPE_SWAP : PART_TYPE_LINUX;
+        mplan[i].bootable = (i == 0);
+    }
+    CHECK(partition_write_mbr((partition_write_fn)mem_wr, NULL, mplan, 5) == 0);
+    n = partition_parse(mem_rd, NULL, p, PART_MAX_ENTRIES);
+    CHECK(n == 5);
+    CHECK(p[4].type == PART_TYPE_SWAP);
+    CHECK(p[4].start_lba == mplan[4].start_lba);
 
     if (failures) {
         printf("[PART] FAILED: %d 处断言失败\n", failures);

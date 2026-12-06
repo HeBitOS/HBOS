@@ -250,6 +250,8 @@ endif
 C_SRCS = \
 	$(SRC_DIR)/kernel.c \
 	$(SRC_DIR)/module.c \
+	$(SRC_DIR)/hpt_policy.c \
+	$(SRC_DIR)/smbios.c \
 	$(SRC_DIR)/selftest.c \
 	$(SRC_DIR)/acpi.c \
 	$(SRC_DIR)/syscall.c \
@@ -269,6 +271,7 @@ C_SRCS = \
 	$(SRC_DIR)/ahci.c \
 	$(SRC_DIR)/nvme.c \
 	$(SRC_DIR)/partition.c \
+	$(SRC_DIR)/installer_core.c \
 	$(SRC_DIR)/fs.c \
 	$(SRC_DIR)/vfs.c \
 	$(SRC_DIR)/ata.c \
@@ -282,12 +285,14 @@ C_SRCS = \
 	$(SRC_DIR)/usb_msc.c \
 	$(SRC_DIR)/smp.c \
 	$(SRC_DIR)/ext2.c \
+	$(SRC_DIR)/xfs.c \
 	$(SRC_DIR)/fat32.c \
 	$(SRC_DIR)/bmp.c \
 	$(SRC_DIR)/inflate.c \
 	$(SRC_DIR)/graphics/blob_unpack.c \
 	$(SRC_DIR)/lib/json.c \
 	$(SRC_DIR)/lib/utf8.c \
+	$(SRC_DIR)/lib/crc32c.c \
 	$(SRC_DIR)/lib/ext4_extent.c \
 	$(SRC_DIR)/exfat.c \
 	$(SRC_DIR)/ui/theme.c \
@@ -302,6 +307,7 @@ C_SRCS = \
 	$(SRC_DIR)/graphics/fbdev.c \
 	$(SRC_DIR)/graphics/font_cjk.c \
 	$(SRC_DIR)/input/mouse.c \
+	$(SRC_DIR)/input/linux_input.c \
 	$(SRC_DIR)/shell/shell.c \
 	$(SRC_DIR)/core/task.c \
 	$(SRC_DIR)/core/sched_core.c \
@@ -320,6 +326,7 @@ C_SRCS = \
 	$(SRC_DIR)/tools/app.c \
 	$(SRC_DIR)/tools/ata.c \
 	$(SRC_DIR)/tools/disk.c \
+	$(SRC_DIR)/tools/installer.c \
 	$(SRC_DIR)/tools/net.c \
 	$(SRC_DIR)/tools/editor.c \
 	$(SRC_DIR)/tools/cc.c \
@@ -398,12 +405,14 @@ GUI_C_SRCS = \
 	$(SRC_GUI_DIR)/apps/app_diag.c \
 	$(SRC_GUI_DIR)/apps/app_notes.c \
 	$(SRC_GUI_DIR)/apps/app_code.c \
-	$(SRC_GUI_DIR)/apps/app_hpt.c
+	$(SRC_GUI_DIR)/apps/app_hpt.c \
+	$(SRC_GUI_DIR)/apps/app_installer.c
 
+C_SRCS += $(SRC_DIR)/drivers/virtio_gpu.c
 ifeq ($(HBOS_ENABLE_GUI),1)
 C_SRCS += $(GUI_C_SRCS)
 else
-C_SRCS += $(SRC_GUI_DIR)/nogui.c
+C_SRCS += $(SRC_GUI_DIR)/nogui.c $(SRC_DIR)/drivers/virtio_gpu.c
 endif
 
 # 按子目录自动纳入新增源文件（无匹配时为空，安全）。
@@ -434,6 +443,7 @@ ASM_SRCS = \
 	$(SRC_USER_DIR)/hpt_repo_blob.asm \
 	$(SRC_USER_DIR)/web_vendor_blob.asm
 
+C_SRCS += $(SRC_DIR)/drivers/virtio_gpu.c
 ifeq ($(HBOS_ENABLE_GUI),1)
 ASM_SRCS += \
 	$(SRC_DIR)/graphics/gui_glyph.asm \
@@ -582,7 +592,7 @@ GRUB_BLOB_DIR   = $(BUILD_DIR)/grub
 GRUB_BOOT_IMG   = $(GRUB_BLOB_DIR)/boot.img
 GRUB_CORE_IMG   = $(GRUB_BLOB_DIR)/core.img
 GRUB_EMBED_CFG  = $(GRUB_BLOB_DIR)/embedded.cfg
-GRUB_MKIMAGE_MODULES = biosdisk part_msdos fat normal multiboot2 search search_fs_file configfile
+GRUB_MKIMAGE_MODULES = biosdisk part_msdos part_gpt fat ext2 xfs normal multiboot2 search search_fs_file configfile
 
 $(GRUB_EMBED_CFG): | $(BUILD_DIR)
 	@mkdir -p $(@D)
@@ -592,7 +602,7 @@ $(GRUB_BOOT_IMG): /usr/lib/grub/i386-pc/boot.img | $(BUILD_DIR)
 	@mkdir -p $(@D)
 	@cp $< $@
 
-$(GRUB_CORE_IMG): $(GRUB_EMBED_CFG) | $(BUILD_DIR)
+$(GRUB_CORE_IMG): $(GRUB_EMBED_CFG) Makefile | $(BUILD_DIR)
 	@mkdir -p $(@D)
 	grub-mkimage -O i386-pc -o $@ -p /boot/grub -c $(GRUB_EMBED_CFG) $(GRUB_MKIMAGE_MODULES)
 	@echo "✓ GRUB core.img: $@ ($$(stat -c %s $@) bytes)"
@@ -1167,10 +1177,104 @@ partition-test: | $(BUILD_DIR)
 		-o $(BUILD_DIR)/test_partition
 	$(BUILD_DIR)/test_partition
 
+hpt-policy-test: | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Isrc tests/hpt_policy_test.c src/hpt_policy.c \
+		-o $(BUILD_DIR)/hpt_policy_test
+	$(BUILD_DIR)/hpt_policy_test
+
+$(BUILD_DIR)/modules/hkernel_sample.hko: modules/hkernel_sample.c | $(BUILD_DIR)
+	@mkdir -p $(@D)
+	$(CC) -m64 -mcmodel=large -fno-pic -fno-pie -mno-red-zone -ffreestanding \
+		-O2 -Wall -Wextra -I$(SRC_DIR) -c $< -o $@
+
+$(BUILD_DIR)/modules/%.hko: modules/%.c | $(BUILD_DIR)
+	@mkdir -p $(@D)
+	$(CC) -m64 -mcmodel=large -fno-pic -fno-pie -mno-red-zone -ffreestanding \
+		-O2 -Wall -Wextra -I$(SRC_DIR) -c $< -o $@
+
+$(BUILD_DIR)/modules/%.so: modules/%.c | $(BUILD_DIR)
+	@mkdir -p $(@D)
+	$(CC) -m64 -shared -fPIC -mno-red-zone -ffreestanding -nostdlib \
+		-O2 -Wall -Wextra -I$(SRC_DIR) -Wl,--hash-style=sysv $< -o $@
+
+hkernel-elf-test: $(BUILD_DIR)/modules/hkernel_sample.hko $(BUILD_DIR)/modules/linux_gpu_drm.so $(BUILD_DIR)/modules/linux_gpu_virtio.so | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Isrc -Itests/host -include tests/host/hbos_shim.h \
+		tests/hkernel_elf_test.c src/module.c tests/host/hbos_string_wrap.c \
+		-o $(BUILD_DIR)/hkernel_elf_test
+	$(BUILD_DIR)/hkernel_elf_test $(BUILD_DIR)/modules/hkernel_sample.hko $(BUILD_DIR)/modules/linux_gpu_drm.so $(BUILD_DIR)/modules/linux_gpu_virtio.so
+
+ext2-format-test: | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/tmp
+	$(CC) -O2 -Wall -Wextra -Isrc -Itests/host -include tests/host/hbos_shim.h \
+		tests/host/test_ext2_format.c src/ext2.c src/lib/ext4_extent.c src/lib/crc32c.c \
+		tests/host/host_fs_backend.c tests/host/hbos_string_wrap.c \
+		-o $(BUILD_DIR)/test_ext2_format
+	$(BUILD_DIR)/test_ext2_format $(BUILD_DIR)/tmp/test_ext2_format.img
+	@if command -v e2fsck >/dev/null 2>&1; then \
+		e2fsck -fn $(BUILD_DIR)/tmp/test_ext2_format.img; \
+	fi
+	@rm -f $(BUILD_DIR)/tmp/test_ext2_format.img
+
+ext4-rw-test: | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/tmp
+	$(CC) -O2 -Wall -Wextra -Isrc -Itests/host -include tests/host/hbos_shim.h \
+		tests/host/test_ext4_rw.c src/ext2.c src/lib/ext4_extent.c src/lib/crc32c.c \
+		tests/host/host_fs_backend.c tests/host/hbos_string_wrap.c \
+		-o $(BUILD_DIR)/test_ext4_rw
+	@truncate -s 32M $(BUILD_DIR)/tmp/test_ext4_rw.img
+	$(BUILD_DIR)/test_ext4_rw $(BUILD_DIR)/tmp/test_ext4_rw.img
+	@if command -v e2fsck >/dev/null 2>&1; then \
+		e2fsck -fn $(BUILD_DIR)/tmp/test_ext4_rw.img; \
+	fi
+	@rm -f $(BUILD_DIR)/tmp/test_ext4_rw.img
+
+xfs-test: | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/tmp
+	$(CC) -O2 -Wall -Wextra -Isrc -Itests/host -include tests/host/hbos_shim.h \
+		tests/host/test_xfs.c src/xfs.c src/lib/crc32c.c \
+		tests/host/host_fs_backend.c tests/host/hbos_string_wrap.c \
+		-o $(BUILD_DIR)/test_xfs
+	@truncate -s 32M $(BUILD_DIR)/tmp/test_xfs.img
+	$(BUILD_DIR)/test_xfs $(BUILD_DIR)/tmp/test_xfs.img
+	@if command -v xfs_repair >/dev/null 2>&1; then \
+		xfs_repair -n $(BUILD_DIR)/tmp/test_xfs.img; \
+	fi
+	@rm -f $(BUILD_DIR)/tmp/test_xfs.img
+
+hid-parser-test: | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Isrc tests/host/test_hid_parser.c \
+		src/usb_hid_parser.c -o $(BUILD_DIR)/test_hid_parser
+	$(BUILD_DIR)/test_hid_parser
+
+linux-input-test: | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -DHBOS_HOST_TEST -Isrc \
+		tests/linux_input_test.c src/input/linux_input.c \
+		-o $(BUILD_DIR)/linux_input_test
+	$(BUILD_DIR)/linux_input_test
+
+hpt-convert-test:
+	python3 tests/test_hpt_fetch_convert.py
+
+hpt-upstream-test: | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -DHPT_HOST_TEST -IHPT/app \
+		tests/host/test_hpt_upstream.c HPT/app/hpt_codec.c \
+		HPT/app/hpt_upstream.c -lpthread -o $(BUILD_DIR)/test_hpt_upstream
+	$(BUILD_DIR)/test_hpt_upstream
+
+server-primitives-test: | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Isrc -Isrc/net -Itests/host -include tests/host/hbos_shim.h \
+		tests/host/test_server_primitives.c src/net/linux_stack.c \
+		tests/host/hbos_string_wrap.c -o $(BUILD_DIR)/test_server_primitives
+	$(BUILD_DIR)/test_server_primitives
+
 # 宿主机测试总入口：CI 和本地都跑这一条。全部是宿主可执行测试，
 # 不需要 QEMU、不需要 root，秒级到分钟级。
 .PHONY: test
-test: check-headers ui-test de-test crypto-test hbfs-batch-test browser-test hive-test inflate-bench partition-test utf8-test i18n-test exfat-test ext4-test sched-test fx-test wm-geo-test wl-test ov-test dirty-test hax-anim-test fd-accmode-test preempt-test ext2-write-test ext4-read-test tmpfs-test
+virtio-gpu-drm-test: | $(BUILD_DIR)
+	gcc -O2 -Wall -Wextra -Isrc tests/host/test_virtio_gpu_drm.c -o $(BUILD_DIR)/test_virtio_gpu_drm
+	./$(BUILD_DIR)/test_virtio_gpu_drm
+
+test: check-headers ui-test de-test crypto-test hbfs-batch-test browser-test hive-test inflate-bench partition-test hpt-policy-test utf8-test i18n-test exfat-test ext4-test sched-test fx-test wm-geo-test wl-test ov-test dirty-test hax-anim-test fd-accmode-test preempt-test ext2-write-test ext4-read-test ext4-rw-test xfs-test tmpfs-test hkernel-elf-test ext2-format-test hid-parser-test linux-input-test hpt-convert-test server-primitives-test hpt-upstream-test virtio-gpu-drm-test
 	@echo "✓ 宿主机测试全部通过"
 
 # 真实鼠标移动：QEMU monitor 注入 mouse_move，验证 QEMU → PS/2 → 内核
@@ -1353,10 +1457,31 @@ run-kde: $(ISO_BIOS) $(KDE_IMG)
 		-netdev user,id=hbosnet -device e1000,netdev=hbosnet \
 		-cdrom $(ISO_BIOS) -boot d \
 		-monitor unix:$(BUILD_DIR)/tmp/monitor/mon.sock,server,nowait \
+		-device qemu-xhci -device usb-tablet \
 		-vga std -display $(KDE_DISPLAY) -serial stdio \
 		| tee $(BUILD_DIR)/tmp/monitor/serial.log
 	@echo ""
 	@echo "QEMU 已退出。完整 serial 日志: $(BUILD_DIR)/tmp/monitor/serial.log"
+
+# VirGL 3D 硬件加速启动（需要宿主机 QEMU 支持 virtio-vga-gl + OpenGL 显示后端）
+run-kde-gl: $(ISO_BIOS) $(KDE_IMG)
+	@if command -v fuser >/dev/null 2>&1 && fuser "$(KDE_IMG)" >/dev/null 2>&1; then \
+		echo "错误: 已有进程占用 $(KDE_IMG)"; exit 1; \
+	fi
+	@mkdir -p $(BUILD_DIR)/tmp/monitor
+	@rm -f $(BUILD_DIR)/tmp/monitor/serial.log
+	@$(QEMU_ENV) $(QEMU) -m $(KDE_MEM) -smp $(KDE_SMP) -enable-kvm -cpu host \
+		-audiodev pa,id=hbos-audio \
+		-device ich9-ahci,id=ahci \
+		-device AC97,audiodev=hbos-audio \
+		-drive id=disk0,file=$(KDE_IMG),format=raw,if=none \
+		-device ide-hd,drive=disk0,bus=ahci.0 \
+		-netdev user,id=hbosnet -device e1000,netdev=hbosnet \
+		-cdrom $(ISO_BIOS) -boot d \
+		-monitor unix:$(BUILD_DIR)/tmp/monitor/mon.sock,server,nowait \
+		-device qemu-xhci -device usb-tablet \
+		-vga none -device virtio-vga-gl -display $(or $(KDE_GL_DISPLAY),gtk,gl=on) -serial stdio \
+		| tee $(BUILD_DIR)/tmp/monitor/serial.log
 
 # 自动验收：启动 VM，按时间采样，判定「面板 / 桌面壁纸 / 窗口」是否达成。
 # 单核下面板约需 400~600 秒才出现，默认观测 700 秒。
@@ -1609,7 +1734,7 @@ HPT_REPO_BIN       = $(BUILD_DIR)/hpt-repo.bin
 $(BUILD_DIR)/hpt-repo:
 	mkdir -p $@
 
-$(HPT_REPO_PACKAGES): tools/genhpt_repo.py $(HAX_ALL_BINS) $(STORE_DEMO_HAX) | $(BUILD_DIR)/hpt-repo
+$(HPT_REPO_PACKAGES): tools/genhpt_repo.py $(HAX_ALL_BINS) $(STORE_DEMO_HAX) $(BUILD_DIR)/modules/linux_gpu_drm.so $(BUILD_DIR)/modules/linux_gpu_drm.hko $(BUILD_DIR)/modules/linux_gpu_virtio.so $(BUILD_DIR)/modules/linux_gpu_virtio.hko | $(BUILD_DIR)/hpt-repo
 	rm -f $(HPT_REPO_DIR)/*.hax
 	python3 tools/genhpt_repo.py $(BUILD_DIR)/app $(HPT_REPO_DIR) $(STORE_DEMO_DIR)
 
@@ -2216,6 +2341,6 @@ clean:
 
 .PHONY: fs-lookup-test
 fs-lookup-test: | $(BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc \
+	$(CC) -O2 -Wall -Wextra -DHBOS_HOST_TEST -ffunction-sections -fdata-sections -Isrc \
 		tests/host/test_fs_lookup.c -Wl,--gc-sections -o $(BUILD_DIR)/test_fs_lookup
 	$(BUILD_DIR)/test_fs_lookup
