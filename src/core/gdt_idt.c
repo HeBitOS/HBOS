@@ -866,6 +866,11 @@ void isr_handler(isr_regs_t *regs) {
     // CPU exception
     const char *name = (vec < 32) ? exc_names[vec] : "Unknown";
     uint64_t cr2_val = (vec == EXC_PF) ? read_cr2() : 0;
+    /* EXC_PF enters via IDT_INT_GATE so CR2 cannot be clobbered before it is
+     * saved on this task's kernel stack.  Restore IF afterwards so demand-page
+     * VFS I/O, locking, and SMP TLB shootdowns remain responsive. */
+    if (vec == EXC_PF && (regs->rflags & 0x200ULL))
+        __asm__ volatile("sti" ::: "memory");
 
     /* 单步探针（排错用，见 task_switch.asm 的 task_debug_single_step）。
      * clone 出来的子进程打了 TF 之后，执行完第一条用户指令就会到这里，
@@ -901,8 +906,18 @@ void isr_handler(isr_regs_t *regs) {
 
     if (vec == EXC_PF && !(regs->err_code & PF_P) &&
         cr2_val >= PAGE_SIZE && cr2_val < 0x0000800000000000ULL) {
-        if (task_handle_demand_fault(cr2_val, regs->err_code) > 0)
+        int df_ret = task_handle_demand_fault(cr2_val, regs->err_code);
+        if (df_ret > 0)
             return;
+        if (df_ret < 0) {
+            console_puts("[PF-DEMAND-FAIL] addr=0x");
+            print_hex64(cr2_val);
+            console_puts(" err=0x");
+            print_hex64(regs->err_code);
+            console_puts(" rip=0x");
+            print_hex64(regs->rip);
+            console_putchar('\n');
+        }
     }
 
     /* A present user write fault on a writable-before-fork COW mapping is
@@ -989,6 +1004,48 @@ void isr_handler(isr_regs_t *regs) {
      * kernel failures.  A registered SA_RESTORER handler may repair the
      * mapping and return to retry the exact faulting instruction. */
     if (vec == EXC_PF && (regs->cs & 3) == 3) {
+        /* Emulate Linux x86_64 legacy vsyscall page (0xffffffffff600000) */
+        if (cr2_val == regs->rip &&
+            (cr2_val & ~0xFFFULL) == 0xffffffffff600000ULL) {
+            uint64_t off = cr2_val & 0xFFFULL;
+            if (off == 0x800ULL) { /* vgetcpu */
+                if (regs->rdi) *(uint32_t *)(uintptr_t)regs->rdi = smp_cpu_index();
+                if (regs->rsi) *(uint32_t *)(uintptr_t)regs->rsi = 0;
+                regs->rax = 0;
+                regs->rip = *(uint64_t *)(uintptr_t)regs->rsp;
+                regs->rsp += 8;
+                return;
+            } else if (off == 0x400ULL) { /* vtime */
+                uint64_t lo, hi;
+                __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+                uint64_t sec = 1796380000ULL + (((hi << 32) | lo) / 2300000000ULL);
+                if (regs->rdi) *(int64_t *)(uintptr_t)regs->rdi = (int64_t)sec;
+                regs->rax = sec;
+                regs->rip = *(uint64_t *)(uintptr_t)regs->rsp;
+                regs->rsp += 8;
+                return;
+            } else if (off == 0x000ULL) { /* vgettimeofday */
+                uint64_t lo, hi;
+                __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+                uint64_t tsc = (hi << 32) | lo;
+                uint64_t sec = 1796380000ULL + (tsc / 2300000000ULL);
+                uint64_t usec = (tsc % 2300000000ULL) / 2300ULL;
+                if (regs->rdi) {
+                    int64_t *tv = (int64_t *)(uintptr_t)regs->rdi;
+                    tv[0] = (int64_t)sec;
+                    tv[1] = (int64_t)usec;
+                }
+                if (regs->rsi) {
+                    int32_t *tz = (int32_t *)(uintptr_t)regs->rsi;
+                    tz[0] = 0;
+                    tz[1] = 0;
+                }
+                regs->rax = 0;
+                regs->rip = *(uint64_t *)(uintptr_t)regs->rsp;
+                regs->rsp += 8;
+                return;
+            }
+        }
         if (linux_signal_prepare_exception(regs, SIGSEGV, cr2_val,
                                            regs->err_code) > 0)
             return;
@@ -1034,7 +1091,15 @@ void isr_handler(isr_regs_t *regs) {
     if ((regs->cs & 3) == 3 &&
         (vec == EXC_BP || vec == EXC_UD || vec == EXC_GP ||
          vec == EXC_DE || vec == EXC_AC || vec == EXC_MF)) {
-        int signal_number = (vec == EXC_BP) ? SIGTRAP : SIGILL;
+        int signal_number = SIGILL;
+        uint64_t fault_addr = regs->rip;
+        if (vec == EXC_BP) signal_number = SIGTRAP;
+        else if (vec == EXC_GP) { signal_number = SIGSEGV; fault_addr = 0; }
+        else if (vec == EXC_DE || vec == EXC_MF) signal_number = SIGFPE;
+        else if (vec == EXC_AC) signal_number = SIGBUS;
+        if (linux_signal_prepare_exception(regs, signal_number, fault_addr,
+                                           regs->err_code) > 0)
+            return;
         console_puts("\n[TRAP] user ");
         console_puts(name);
         console_puts(" rip=0x");
@@ -1091,9 +1156,6 @@ void isr_handler(isr_regs_t *regs) {
         dump_user_backtrace(regs->rip, regs->rbp);
         dump_user_stack_window(regs->rsp);
         if (linux_debug_syscall_dump) linux_syscall_trace_dump();
-        if (linux_signal_prepare_exception(regs, signal_number, regs->rip,
-                                           regs->err_code) > 0)
-            return;
         task_t *task = task_current();
         if (task) task->sig_exit_code = signal_number;
         task_set_exit_status(128 + signal_number);
@@ -1343,12 +1405,14 @@ void irq_handler(isr_regs_t *regs) {
     }
 
     if (irq == 12) {
+        int mouse_byte = 0;
         if (io_in8(0x64) & 1) {
             uint8_t st = io_in8(0x64);
             if (st & 0x20) {
                 uint8_t b = io_in8(0x60);
                 extern void ps2_mouse_enqueue_byte(uint8_t b);
                 ps2_mouse_enqueue_byte(b);
+                mouse_byte = 1;
             } else {
                 uint8_t sc = io_in8(0x60);
                 extern void kb_irq_enqueue_scancode(uint8_t sc);
@@ -1356,6 +1420,10 @@ void irq_handler(isr_regs_t *regs) {
             }
         }
         pic_send_eoi(12);
+        if (mouse_byte) {
+            extern void mouse_drain_irq(void);
+            mouse_drain_irq();
+        }
         return;
     }
 
@@ -1411,8 +1479,9 @@ void gdt_idt_init(void) {
         uint64_t addr = isr_stub_table[i];
         idt_set_entry(i, addr, IDT_PRESENT | IDT_DPL0 | IDT_INT_GATE);
     }
-    // Page fault as trap gate (preserves interrupt flag)
-    idt_set_entry(EXC_PF, isr_stub_table[EXC_PF], IDT_PRESENT | IDT_DPL0 | IDT_TRAP_GATE);
+    // Page fault MUST use an interrupt gate so IF=0 until read_cr2() captures CR2 atomically;
+    // a trap gate lets timer/SMP preemption overwrite CR2 or migrate CPUs before read_cr2().
+    idt_set_entry(EXC_PF, isr_stub_table[EXC_PF], IDT_PRESENT | IDT_DPL0 | IDT_INT_GATE);
     /* #BP 必须允许 ring3 直接触发（int3 从用户态进内核），否则会被
      * CPU 当成 IDT 门权限不足 → #GP。Chromium/glibc 的断言都依赖它。 */
     idt_set_entry(EXC_BP, isr_stub_table[EXC_BP], IDT_PRESENT | IDT_DPL3 | IDT_INT_GATE);

@@ -33,7 +33,7 @@
 #endif
 #define PAGE_MASK (~(PAGE_SIZE - 1))
 
-#define ELF_ARG_MAX 32
+#define ELF_ARG_MAX 256
 #define ELF_ENV_MAX 128
 #define ELF_ARG_BYTES_MAX 65536
 #define ELF_INTERP_PATH_MAX 256
@@ -1141,7 +1141,7 @@ int elf64_load_vfs_and_exec(struct vfs_node *node,
     }
 
     {
-        static unsigned exec_arg_budget = 20;
+        static unsigned exec_arg_budget = 200;
         if (exec_arg_budget) {
             exec_arg_budget--;
             console_puts("[EXEC-ARGV]");

@@ -3111,6 +3111,7 @@ uint64_t linux_compat_shm_page(struct vfs_node *node, uint64_t page_index, void 
 uint64_t linux_compat_shm_lookup(struct vfs_node *node, uint64_t page_index);
 /* 见 src/linux_compat.h:240 */
 void linux_compat_shm_unmap(struct vfs_node *node, uint64_t backing_offset, uint64_t bytes);
+void linux_compat_shm_invalidate(struct vfs_node *node);
 /* 见 src/linux_compat.h:243 */
 int linux_compat_timerfd_create(int clockid, int flags);
 /* 见 src/linux_compat.h:244 */

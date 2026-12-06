@@ -31,6 +31,10 @@
  *         FD_GETFL_MASK        F_GETFL 允许返回的状态位
  *         FD_SETFL_MASK        F_SETFL 允许修改的状态位
  *         FD_O_APPEND/FD_O_NONBLOCK/FD_O_CLOEXEC  Linux ABI 标志数值
+ *         FD_SOCK_REUSEADDR   socket SO_REUSEADDR 预置标记
+ *         FD_SOCK_REUSEPORT   socket SO_REUSEPORT 预置标记
+ *         FD_SOCK_NODELAY     socket TCP_NODELAY 预置标记
+ *         FD_SOCK_BIND_ANY    socket 绑定 0.0.0.0 双栈监听标记
  *   函数  fd_accmode_of         取条目 flags 的访问模式
  *         fd_getfl_flags        flags → F_GETFL 返回值
  *         fd_setfl_apply        F_SETFL 只改 APPEND/NONBLOCK，保留访问模式
@@ -159,6 +163,11 @@ typedef struct {
 #define FD_ORIGIN_INHERIT 5   /* fork 之后从父进程继承 */
 #define FD_ORIGIN_SHM     6   /* /dev/shm 或 /tmp 覆盖层 open */
 
+#define FD_SOCK_REUSEADDR 0x01U
+#define FD_SOCK_REUSEPORT 0x02U
+#define FD_SOCK_NODELAY   0x04U
+#define FD_SOCK_BIND_ANY  0x08U
+
 typedef struct {
     bool used;
     vfs_node_t *node;
@@ -168,7 +177,9 @@ typedef struct {
     int type;
     uint16_t local_port;
     uint8_t origin;      /* FD_ORIGIN_*：条目来源标签 */
+    uint8_t sock_opts;   /* FD_SOCK_*：socket 预设选项与通配绑定状态 */
     int32_t origin_pid;  /* FD_ORIGIN_INHERIT 时为父进程 pid */
+    uint32_t open_id;    /* 打开文件描述标识（kcmp KCMP_FILE 用，dup/fork 继承） */
     pipe_t *pipe;
     /* Resolved path this fd was opened with. vfs_node_t itself has no
      * parent/children links (see vfs.h) -- listing a directory's contents

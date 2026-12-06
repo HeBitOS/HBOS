@@ -305,7 +305,7 @@ int ac97_stream_write(const void *data, uint32_t bytes) {
     pcm_bytes += done;
     if (done && (pid != pcm_last_pid || pcm_bytes >= pcm_next_log)) {
         pcm_last_pid = pid;
-        pcm_next_log = pcm_bytes + 192000;
+        pcm_next_log = pcm_bytes + 4194304U;
         console_puts("[AUDIO] PCM stream pid=");
         ac97_put_dec(pid);
         console_puts(" bytes=");

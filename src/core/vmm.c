@@ -749,7 +749,9 @@ void vmm_set_pml4(uint64_t pml4_phys) {
     __asm__ volatile("mov %0, %%cr3" :: "r"(pml4_phys) : "memory");
 }
 
-static uint64_t g_next_mmio_virt = 0x100000000ULL; // 4GB virtual base
+/* 4GB 物理基址在 6GiB 内存下会撞上 2MB 大页恒等映射；放到高半核 MMIO 空间
+ * (PML4[288], 所有地址空间在 clone_lower_half 里共享高 256 项)。 */
+static uint64_t g_next_mmio_virt = 0xFFFF900000000000ULL;
 
 void *vmm_map_mmio(uint64_t phys_addr, size_t size) {
     uint64_t virt_start = g_next_mmio_virt;
@@ -757,6 +759,14 @@ void *vmm_map_mmio(uint64_t phys_addr, size_t size) {
         if (vmm_map_page(virt_start + off, phys_addr + off,
                          VMM_P | VMM_W | VMM_CD) != 0)
             return NULL;
+    }
+    if (g_kernel_pml4_phys) {
+        pte_t *active = vmm_active_pml4();
+        pte_t *kernel = (pte_t *)(uintptr_t)g_kernel_pml4_phys;
+        if (active && kernel && active != kernel) {
+            uint64_t idx = VMM_IDX(virt_start, VMM_PML4);
+            if (!(kernel[idx] & VMM_P)) kernel[idx] = active[idx];
+        }
     }
     g_next_mmio_virt += size;
     return (void *)(uintptr_t)virt_start;

@@ -1,4 +1,5 @@
 #include "../ac97.h"
+#include "../core/pmm.h"
 #include "../wav.h"
 #include "../fs.h"
 #include "../graphics/graphics.h"
@@ -26,12 +27,9 @@ static int ensure_ac97(void) {
     return ac97_init() == 0;
 }
 
-/* 目前一次性把整个文件读进这块静态缓冲——WAV 播放上限本来就卡在
- * ac97_play_pcm16() 的 buffer descriptor 容量（32 条 * 0xFFFE 采样点 ≈
- * 4MB PCM 数据，48kHz 立体声下约 22 秒），不需要流式读取，缓冲区按这个
- * 上限留一点余量就够。 */
+/* 播放缓冲改为按需向 PMM 申请并在返回前立即释放，消除 5 MiB 常驻静态 BSS。
+ * WAV 播放上限仍受 ac97_play_pcm16() 的 buffer descriptor 容量制约（约 4~5 MiB）。 */
 #define PLAYWAV_MAX_BYTES (5 * 1024 * 1024)
-static uint8_t g_playwav_buf[PLAYWAV_MAX_BYTES];
 
 static void cmd_playwav(int argc, char **argv) {
     if (argc < 2) {
@@ -49,19 +47,28 @@ static void cmd_playwav(int argc, char **argv) {
         return;
     }
     uint32_t n = f->size;
-    if (n > PLAYWAV_MAX_BYTES) {
-        console_puts("\x1b[31mplaywav: 文件太大\x1b[0m\n");
+    if (n == 0 || n > PLAYWAV_MAX_BYTES) {
+        console_puts("\x1b[31mplaywav: 文件大小无效或太大\x1b[0m\n");
         return;
     }
-    uint32_t got = fs_read_file_data(f, 0, g_playwav_buf, n);
+    size_t pages = ((size_t)n + 4095U) / 4096U;
+    uint64_t wav_phys = pmm_alloc_blocks(pages);
+    if (!wav_phys) {
+        console_puts("\x1b[31mplaywav: 内存不足\x1b[0m\n");
+        return;
+    }
+    uint8_t *wav_buf = (uint8_t *)(uintptr_t)wav_phys;
+    uint32_t got = fs_read_file_data(f, 0, wav_buf, n);
     if (got != n) {
         console_puts("\x1b[31mplaywav: 读取失败\x1b[0m\n");
+        pmm_free_blocks(wav_phys, pages);
         return;
     }
 
     wav_info_t info;
-    if (wav_parse(g_playwav_buf, n, &info) < 0) {
+    if (wav_parse(wav_buf, n, &info) < 0) {
         console_puts("\x1b[31mplaywav: 不是 PCM/16 位 WAV 文件\x1b[0m\n");
+        pmm_free_blocks(wav_phys, pages);
         return;
     }
 
@@ -79,8 +86,10 @@ static void cmd_playwav(int argc, char **argv) {
 
     if (ac97_play_pcm16(info.pcm, info.frame_count, info.channels) < 0) {
         console_puts("\x1b[31mplaywav: 播放失败（可能太长，一次最多约 44 秒立体声）\x1b[0m\n");
+        pmm_free_blocks(wav_phys, pages);
         return;
     }
+    pmm_free_blocks(wav_phys, pages);
     console_puts("\x1b[32mplaywav: 播放完成\x1b[0m\n");
 }
 

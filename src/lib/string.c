@@ -69,6 +69,17 @@ void *memset(void *s, int c, uint64_t n) {
         do { *p++ = b; } while (--n);
         return s;
     }
+#if defined(__x86_64__)
+    if (n >= 256) {
+        uint8_t *d = p;
+        uint64_t cnt = n;
+        __asm__ volatile("rep stosb"
+                         : "+D"(d), "+c"(cnt)
+                         : "a"((uint8_t)c)
+                         : "memory");
+        return s;
+    }
+#endif
     const uint64_t word = BYTE_REP8(c);
     uint64_t head = (0u - (uintptr_t)p) & 7u;          /* 到对齐边界的字节数 */
     if (head > n) head = n;
@@ -101,6 +112,18 @@ void *memcpy(void *dest, const void *src, uint64_t n) {
     uint8_t       *d  = (uint8_t *)dest;
     const uint8_t *sp = (const uint8_t *)src;
     if (n == 0) return dest;
+#if defined(__x86_64__)
+    if (n >= 256) {
+        uint8_t *d8 = d;
+        const uint8_t *s8 = sp;
+        uint64_t cnt = n;
+        __asm__ volatile("rep movsb"
+                         : "+D"(d8), "+S"(s8), "+c"(cnt)
+                         :
+                         : "memory");
+        return dest;
+    }
+#endif
     if (n < WORD_OP_MIN_BYTES || (((uintptr_t)d ^ (uintptr_t)sp) & 7u)) {
         do { *d++ = *sp++; } while (--n);              /* 短块 / 不同余 */
         return dest;

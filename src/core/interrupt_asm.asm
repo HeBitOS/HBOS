@@ -314,6 +314,12 @@ linux_syscall_entry:
     push r11
     push qword 0x1B
     push rcx
+    ; User GS/RSP are now saved on the task's kernel stack; run Linux syscalls
+    ; with IF matching caller state so SMP TLB shootdowns & preemption work.
+    test r11, 0x200
+    jz .linux_entry_keep_cli
+    sti
+.linux_entry_keep_cli:
 
     ; Preserve the user callee-saved register set as part of the syscall
     ; return frame.  clone3 needs an exact child resume context, and signal
@@ -343,6 +349,7 @@ linux_syscall_entry:
     mov [rsp], rax
     mov rdi, rsp
     call linux_signal_prepare_return
+    cli
     ; A bad CS/SS makes IRET fault in ring 0 and panic the whole machine.
     ; Check the selectors while the complete return frame is still available.
     cmp qword [rsp + 128], 0x1B

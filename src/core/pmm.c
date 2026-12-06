@@ -263,26 +263,35 @@ void pmm_init(void *mbi) {
     if (!mmap_tag) return;  // 没有内存映射 → 无法初始化
     g_mmap_tag = mmap_tag;
 
-    // ---- 步骤 1: 找到最大物理地址 ----
+    // ---- 步骤 1: 找到最大物理地址与真实可用物理内存总量 ----
     uint64_t max_addr = 0;
+    uint64_t usable_mem = 0;
     uint64_t entry_count = (mmap_tag->size - 8) / mmap_tag->entry_size;
 
     for (uint64_t i = 0; i < entry_count; i++) {
         struct mb2_mmap_entry *e = &mmap_tag->entries[i];
         if (e->type == 1) {  // 类型 1 = 可用内存
+            uint64_t base = e->base_addr;
             uint64_t end = e->base_addr + e->length;
             if (end > max_addr) max_addr = end;
+            if (base < PMM_MANAGED_LIMIT) {
+                if (end > PMM_MANAGED_LIMIT) end = PMM_MANAGED_LIMIT;
+                if (end > base) usable_mem += (end - base);
+            }
         }
     }
 
-    if (max_addr == 0) max_addr = 16 * 1024 * 1024;  // 回退: 16MB
+    if (max_addr == 0) {
+        max_addr = 16 * 1024 * 1024;  // 回退: 16MB
+        usable_mem = max_addr;
+    }
     /* 见 PMM_IDENTITY_LIMIT：超过恒等映射的 RAM 一律不纳入管理，
      * 否则分配出去的页内核写不了。 */
     if (max_addr > PMM_MANAGED_LIMIT) max_addr = PMM_MANAGED_LIMIT;
     max_addr = (max_addr + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);  // 页对齐
 
     g_total_pages = max_addr >> PAGE_SHIFT;
-    g_total_mem = max_addr;
+    g_total_mem = usable_mem;
 
     size_t bitmap_bytes = (g_total_pages + 7) / 8;  // 每页 1 bit
     size_t bitmap_storage = (bitmap_bytes + 7) & ~(size_t)7;
@@ -391,7 +400,14 @@ uint64_t pmm_alloc_page(void) {
     if (g_free_pages == 0) {
         /* 没有空闲页：先尝试回收（页缓存等），成功则继续分配。 */
         if (g_reclaim_hook) (void)g_reclaim_hook(0);
-        if (g_free_pages == 0) return 0;   /* 回收后仍然不够 → ENOMEM */
+        if (g_free_pages == 0) {
+            static volatile int oom_logged;
+            if (!__atomic_exchange_n(&oom_logged, 1, __ATOMIC_RELAXED)) {
+                extern void smp_panic_puts(const char *s);
+                smp_panic_puts("\n[PMM-OOM] out of physical pages!\n");
+            }
+            return 0;   /* 回收后仍然不够 → ENOMEM */
+        }
     }
     uint64_t irq_flags = pmm_lock();
     int64_t idx = bitmap_find_first();
@@ -600,7 +616,8 @@ uint64_t pmm_query_max_phys(void) {
  */
 void pmm_enable_high_memory(uint64_t limit) {
     if (!g_mmap_tag || !g_total_pages) return;
-    if (limit > g_total_mem) limit = g_total_mem;
+    uint64_t max_phys = g_total_pages << PAGE_SHIFT;
+    if (limit > max_phys) limit = max_phys;
     if (limit <= PMM_LOW_LIMIT || limit <= g_high_enabled) return;
 
     uint64_t entry_count =

@@ -103,10 +103,13 @@ static size_t align_up(size_t value, size_t alignment) {
 }
 
 static uint64_t heap_lock_irqsave(void) {
+    extern void smp_tlb_poll(void);
     uint64_t flags;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
-    while (__sync_lock_test_and_set(&heap_lock, 1U))
+    while (__sync_lock_test_and_set(&heap_lock, 1U)) {
+        smp_tlb_poll();
         __asm__ volatile("pause");
+    }
     return flags;
 }
 

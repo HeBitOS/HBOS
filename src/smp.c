@@ -197,9 +197,21 @@ void smp_tlb_shootdown_mm(uint64_t pml4_phys) {
         sent = 1;
     }
     if (sent) {
+        uint32_t spins = 0;
         for (int i = 0; i < cpu_count; i++)
             while (tickets[i] && __atomic_load_n(&tlb_completed[i], __ATOMIC_ACQUIRE) < tickets[i]) {
                 smp_tlb_poll();
+                if (++spins == 80000000u) {
+                    smp_panic_puts("\n[TLB-STUCK] self=");
+                    smp_panic_hex((uint64_t)self);
+                    smp_panic_puts(" wait_cpu=");
+                    smp_panic_hex((uint64_t)i);
+                    smp_panic_puts(" req=");
+                    smp_panic_hex(tickets[i]);
+                    smp_panic_puts(" done=");
+                    smp_panic_hex(__atomic_load_n(&tlb_completed[i], __ATOMIC_RELAXED));
+                    smp_panic_puts("\n");
+                }
                 __asm__ volatile("pause");
             }
     }

@@ -18,6 +18,9 @@
 #include "graphics/graphics.h"
 #include "shell/shell.h"
 #include "core/task.h"
+#include "pci.h"
+#include "gpu.h"
+#include "drivers/virtio_gpu.h"
 #include "core/cpu.h"
 #include "core/io.h"
 #include "core/pmm.h"
@@ -30,6 +33,39 @@
 #include "smp.h"
 #include "version.h"
 #include "net.h"
+#include "smbios.h"
+#include "module.h"
+#include "input/mouse.h"
+#include "input/linux_input.h"
+
+static int hkernel_builtin_noop(void) { return 0; }
+
+static hbos_module_t g_hkernel_core_mod = {
+    .name = "hkernel_core",
+    .version = HBOS_VERSION_REL,
+    .init = hkernel_builtin_noop,
+    .author = "HBOS",
+    .abi_version = HKERNEL_ABI_VERSION,
+    .size_bytes = 65536U,
+};
+
+static hbos_module_t g_hkernel_mouse_mod = {
+    .name = "hkernel_input_mouse",
+    .version = HBOS_VERSION_REL,
+    .init = hkernel_builtin_noop,
+    .author = "HBOS",
+    .abi_version = HKERNEL_ABI_VERSION,
+    .size_bytes = 24576U,
+};
+
+static hbos_module_t g_hkernel_gpu_fb_mod = {
+    .name = "hkernel_gpu_fb",
+    .version = HBOS_VERSION_REL,
+    .init = hkernel_builtin_noop,
+    .author = "HBOS",
+    .abi_version = HKERNEL_ABI_VERSION,
+    .size_bytes = 32768U,
+};
 
 // ============================================================
 // 串口调试输出 (COM1, I/O 端口 0x3F8)
@@ -67,6 +103,22 @@ static void serial_putc(char c) {
 /** 向串口发送一个以 NUL 结尾的字符串（\n 自动转为 \r\n） */
 static void serial_print(const char *s) {
     while (*s) { if (*s == '\n') serial_putc('\r'); serial_putc(*s++); }
+}
+static void serial_print_tick(const char *tag) {
+    uint64_t t = pit_get_ticks();
+    char b[24]; int i = 0;
+    if (!t) b[i++] = '0';
+    else {
+        char tmp[24]; int j = 0;
+        while (t) { tmp[j++] = (char)('0' + (int)(t % 10)); t /= 10; }
+        while (j) b[i++] = tmp[--j];
+    }
+    b[i] = 0;
+    serial_print("[BOOT-T] ");
+    serial_print(tag);
+    serial_print("=");
+    serial_print(b);
+    serial_print("\n");
 }
 
 // Forward declarations
@@ -153,12 +205,29 @@ void kmain(void *mbi) {
     // ---- Phase 5: 内核堆 ----
     // 简单的 bump 分配器，128KB 静态池，用于 kmalloc/kfree
     heap_init();
+    smbios_init();
 
     // ---- Phase 5.5: 文件系统 + 任务 + 自测 ----
     // VFS: 基于 ramfs 的内存文件系统（可选 HBFS 磁盘后端）
     // 任务: 协作式轮转调度器，最多 16 个任务
     // 自测: POSIX open/read/write/close/stat/unlink 冒烟测试
+#if HBOS_ENABLE_GUI
+    serial_print_tick("pre_gpu");
+    gpu_init();
+#else
+    {
+        pci_device_t vdev;
+        if ((pci_find_class(0x03, 0x80, 0xFF, &vdev) == 0 ||
+             pci_find_class(0x03, 0x00, 0xFF, &vdev) == 0) &&
+            vdev.vendor_id == 0x1AF4 && vdev.device_id == 0x1050) {
+            extern int virtio_gpu_probe_init(const pci_device_t *pdev);
+            virtio_gpu_probe_init(&vdev);
+        }
+    }
+#endif
+    serial_print_tick("pre_vfs");
     vfs_init();
+    serial_print_tick("vfs");
     task_init();
     int_enable();
     net_init();
@@ -167,6 +236,7 @@ void kmain(void *mbi) {
         if (linux_net_stack_load() < 0)
             serial_print("[MODULE] linux-net-stack load failed\n");
     }
+    serial_print_tick("net_init");
     /* 静态配置 IPv4（QEMU user-net 的固定约定）：
      *   guest 10.0.2.15 / 24，网关 10.0.2.2，DNS 10.0.2.3
      * 之前开机从不调用 net_configure()/net_dhcp()，所以 guest 永远没有 IP，
@@ -185,74 +255,14 @@ void kmain(void *mbi) {
         int ncfg = net_configure(ip, mask, gw, dns);
         if (ncfg == 0) {
             serial_print("[KERN] net: ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3\n");
-            extern int net_ping(uint32_t ip, uint32_t timeout_ms);
-            /* 网络自检：ping 之前/之后把 e1000 的接收状态打出来。
-             * rx 一直是 0 时，必须区分"硬件没写描述符"和"写了但没取"。 */
-            {
-                extern uint32_t net_e1000_reg(uint32_t off);
-                extern uint32_t net_e1000_rx0_status(void);
-                serial_print("[NET-DIAG] RCTL=0x");
-                { uint32_t v = net_e1000_reg(0x0100); char b[16]; int i=0;
-                  const char *hx="0123456789abcdef";
-                  for (int sh=28; sh>=0; sh-=4) b[i++]=hx[(v>>sh)&0xF];
-                  b[i]=0; serial_print(b); }
-                serial_print(" RDH=0x");
-                { uint32_t v = net_e1000_reg(0x2810); char b[16]; int i=0;
-                  const char *hx="0123456789abcdef";
-                  for (int sh=28; sh>=0; sh-=4) b[i++]=hx[(v>>sh)&0xF];
-                  b[i]=0; serial_print(b); }
-                serial_print(" RDT=0x");
-                { uint32_t v = net_e1000_reg(0x2818); char b[16]; int i=0;
-                  const char *hx="0123456789abcdef";
-                  for (int sh=28; sh>=0; sh-=4) b[i++]=hx[(v>>sh)&0xF];
-                  b[i]=0; serial_print(b); }
-                serial_print("\n");
-            }
-            /* 重试多次：硬件确认能收到帧（rx0_status 的 DD=1），
-             * 但第一次 ping 常在 ARP 应答到达前就超时了（单核、软件栈）。 */
-            int pong = -1;
-            for (int attempt2 = 0; attempt2 < 2; attempt2++) {
-                pong = net_ping(gw, 500);
-                if (pong == 0) {
-                    serial_print("[KERN] net: ping OK on attempt ");
-                    { char b[4]; b[0]=(char)('1'+attempt2); b[1]=0; serial_print(b); }
-                    serial_print("\n");
-                    break;
-                }
-            }
-            extern uint32_t net_e1000_rx0_status(void);
-            serial_print("[NET-DIAG] after ping rx0_status=0x");
-            { uint32_t v = net_e1000_rx0_status(); char b[16]; int i=0;
-              const char *hx="0123456789abcdef";
-              for (int sh=28; sh>=0; sh-=4) b[i++]=hx[(v>>sh)&0xF];
-              b[i]=0; serial_print(b); }
-            serial_print("\n");
-            serial_print(pong == 0 ? "[KERN] net: ping 10.0.2.2 OK\n"
-                                   : "[KERN] net: ping 10.0.2.2 FAIL\n");
-            /* 收发计数：区分"没发出去" / "发了没回" / "回了没收到" */
-            {
-                const net_device_t *dev = net_primary();
-                if (dev) {
-                    uint64_t v[3];
-                    v[0] = dev->tx_packets; v[1] = dev->rx_packets; v[2] = dev->tx_errors;
-                    const char *nm[3] = { " tx=", " rx=", " txerr=" };
-                    for (int k2 = 0; k2 < 3; k2++) {
-                        char nb[24]; int ii = 0; uint64_t vv = v[k2];
-                        if (!vv) nb[ii++] = '0';
-                        else { char t[24]; int jj = 0;
-                               while (vv) { t[jj++] = (char)('0' + (int)(vv % 10)); vv /= 10; }
-                               while (jj) nb[ii++] = t[--jj]; }
-                        nb[ii] = 0;
-                        serial_print(nm[k2]); serial_print(nb);
-                    }
-                    serial_print("\n");
-                }
-            }
+            /* Skip blocking gateway ICMP probe on fast boot; ARP resolves lazily on first packet. */
         } else {
             serial_print("[KERN] net: configure FAILED (no NIC or link down)\n");
         }
     }
+    serial_print_tick("net_ping");
     selftest_run();
+    serial_print_tick("selftest");
 
     // 内置 HPT 软件仓库（/packages）：镜像自带的 HAX 应用，供 hpt 装卸
     extern void hpt_repo_seed_init(void);
@@ -343,6 +353,17 @@ void kmain(void *mbi) {
     serial_print("[KERN] seed: distro identity\n");
     distro_seed_init();
     serial_print("[KERN] seed: distro identity done\n");
+    serial_print_tick("seeds");
+
+    /* 在 IF=1 上下文初始化键鼠后端并登记 hkernel 核心模块，避免 IRQ0 关中断
+     * 期间探测 PS/2/USB，同时确保原生 GUI 与 KDE/Wayland 互不丢包。 */
+    (void)mouse_init();
+    (void)linux_input_init();
+    (void)hkernel_module_load(&g_hkernel_core_mod);
+    (void)hkernel_module_load(&g_hkernel_mouse_mod);
+    (void)hkernel_module_load(&g_hkernel_gpu_fb_mod);
+    hkernel_autoload_modules();
+    serial_print_tick("input_gpu");
 
     // ---- Phase 6: Shell ----
     // 注册所有内置命令（help, ls, cat, echo 等）
@@ -351,6 +372,7 @@ void kmain(void *mbi) {
     tool_init_all();
 
     serial_print("[KERN] Shell ready\n");
+    serial_print_tick("shell_ready");
 
     shell_run();  // 永不返回
 }
