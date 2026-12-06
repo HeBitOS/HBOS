@@ -56,6 +56,7 @@ typedef struct { uint8_t b[16]; uint8_t code; } guid_map_t;
 /* 磁盘上的原始字节序（前 3 段小端、后 2 段大端，按规范直接写成字节序列） */
 static const guid_map_t g_guid_map[] = {
     {{0xC1,0x2A,0x73,0x28,0xF8,0x1F,0x11,0xD2,0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B}, 0xEF}, /* EFI System */
+    {{0x48,0x61,0x68,0x21,0x49,0x64,0x6F,0x6E,0x74,0x4E,0x65,0x65,0x64,0x45,0x46,0x49}, PART_TYPE_BIOS_BOOT}, /* BIOS Boot */
     {{0xEB,0xD0,0xA0,0xA2,0xB9,0xE5,0x44,0x33,0x87,0xC0,0x68,0xB6,0xB7,0x26,0x99,0xC7}, 0x07}, /* MS basic data */
     {{0x0F,0xC6,0x3D,0xAF,0x84,0x83,0x47,0x72,0x8E,0x79,0x3D,0x69,0xD8,0x47,0x7D,0xE4}, 0x83}, /* Linux fs */
     {{0x06,0x57,0xFD,0x6D,0xA4,0xAB,0x43,0xC4,0x84,0xE5,0x09,0x33,0xC8,0x4B,0x4F,0x4F}, 0x82}, /* Linux swap */
@@ -236,6 +237,287 @@ const char *partition_type_name(uint8_t type) {
         case 0xAF: return "HFS+";
         case 0xEF: return "EFI System";
         case 0xEE: return "GPT protective";
+        case PART_TYPE_BIOS_BOOT: return "BIOS Boot";
         default:   return "unknown";
     }
+}
+
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+static void put_le64(uint8_t *p, uint64_t v) {
+    put_le32(p, (uint32_t)(v & 0xFFFFFFFFu));
+    put_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void fill_mbr_slot(uint8_t *e, uint8_t bootable, uint8_t type,
+                          uint32_t start_lba, uint32_t sectors) {
+    p_zero(e, 16);
+    e[0] = bootable ? 0x80u : 0x00u;
+    e[1] = 0xFEu; e[2] = 0xFFu; e[3] = 0xFFu;
+    e[4] = type;
+    e[5] = 0xFEu; e[6] = 0xFFu; e[7] = 0xFFu;
+    put_le32(e + 8, start_lba);
+    put_le32(e + 12, sectors);
+}
+
+int partition_write_mbr(partition_write_fn wr, void *ctx,
+                        const partition_plan_entry_t *parts, int count) {
+    if (!wr || !parts || count <= 0 || count > PART_MAX_ENTRIES) return -1;
+    uint8_t mbr[SEC];
+    p_zero(mbr, SEC);
+
+    if (count <= 4) {
+        for (int i = 0; i < count; i++) {
+            fill_mbr_slot(mbr + 446 + i * 16, parts[i].bootable, parts[i].type,
+                          (uint32_t)parts[i].start_lba, (uint32_t)parts[i].sectors);
+        }
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        return wr(ctx, 0, mbr);
+    }
+
+    /* 超过 4 个分区：前 3 个主分区，第 4 个扩展分区覆盖后续空间；每个逻辑分区前保留 1 扇区 EBR */
+    for (int i = 0; i < 3; i++) {
+        fill_mbr_slot(mbr + 446 + i * 16, parts[i].bootable, parts[i].type,
+                      (uint32_t)parts[i].start_lba, (uint32_t)parts[i].sectors);
+    }
+    uint64_t ext_base = parts[3].start_lba - 1;
+    if (ext_base < 1) return -1;
+    uint64_t ext_end = parts[count - 1].start_lba + parts[count - 1].sectors;
+    fill_mbr_slot(mbr + 446 + 3 * 16, 0, 0x0Fu,
+                  (uint32_t)ext_base, (uint32_t)(ext_end - ext_base));
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    if (wr(ctx, 0, mbr) < 0) return -1;
+
+    uint64_t cur_ebr = ext_base;
+    for (int i = 3; i < count; i++) {
+        uint8_t ebr[SEC];
+        p_zero(ebr, SEC);
+        uint32_t l_rel = (uint32_t)(parts[i].start_lba - cur_ebr);
+        fill_mbr_slot(ebr + 446, parts[i].bootable, parts[i].type,
+                      l_rel, (uint32_t)parts[i].sectors);
+        if (i + 1 < count) {
+            uint64_t nx_ebr = parts[i + 1].start_lba - 1;
+            uint32_t nx_rel = (uint32_t)(nx_ebr - ext_base);
+            uint32_t nx_cnt = (uint32_t)(parts[i + 1].start_lba + parts[i + 1].sectors - nx_ebr);
+            fill_mbr_slot(ebr + 446 + 16, 0, 0x05u, nx_rel, nx_cnt);
+        }
+        ebr[510] = 0x55;
+        ebr[511] = 0xAA;
+        if (wr(ctx, cur_ebr, ebr) < 0) return -1;
+        if (i + 1 < count) cur_ebr = parts[i + 1].start_lba - 1;
+    }
+    return 0;
+}
+
+static void gpt_type_guid_for(const partition_plan_entry_t *p, uint8_t out[16]) {
+    if (!guid_is_zero(p->guid)) { p_copy(out, p->guid, 16); return; }
+    for (unsigned i = 0; i < sizeof(g_guid_map) / sizeof(g_guid_map[0]); i++) {
+        if (g_guid_map[i].code == p->type) { p_copy(out, g_guid_map[i].b, 16); return; }
+    }
+    /* 默认 Linux filesystem GUID */
+    p_copy(out, g_guid_map[3].b, 16);
+}
+
+static void gpt_unique_guid(uint32_t seed, uint8_t out[16]) {
+    /* 生成确定性 UUIDv4 字节序列（前 3 组 LE、后 2 组 BE 均满足 RFC 4122 格式） */
+    uint32_t v0 = 0x48424F53u ^ (seed * 2654435761u);
+    uint32_t v1 = 0x32564152u ^ (seed * 2246822519u);
+    uint32_t v2 = 0x9E3779B9u ^ (seed * 3266489917u);
+    uint32_t v3 = 0x85EBCA6Bu ^ (seed * 668265263u);
+    put_le32(out + 0, v0);
+    put_le32(out + 4, v1);
+    put_le32(out + 8, v2);
+    put_le32(out + 12, v3);
+    out[7] = (uint8_t)((out[7] & 0x0Fu) | 0x40u);
+    out[8] = (uint8_t)((out[8] & 0x3Fu) | 0x80u);
+}
+
+static void gpt_write_name(uint8_t *dst72, const char *name) {
+    p_zero(dst72, 72);
+    if (!name) return;
+    for (int i = 0; i < 36 && name[i]; i++) {
+        put_le16(dst72 + i * 2, (uint8_t)name[i]);
+    }
+}
+
+int partition_write_gpt(partition_write_fn wr, void *ctx,
+                        uint64_t total_sectors,
+                        const partition_plan_entry_t *parts, int count) {
+    if (!wr || !parts || count <= 0 || count > 128 || total_sectors < 128) return -1;
+
+    uint64_t first_usable = 34;
+    uint64_t last_usable = total_sectors - 34;
+    if (last_usable <= first_usable) return -1;
+
+    for (int i = 0; i < count; i++) {
+        if (!parts[i].sectors || parts[i].start_lba < first_usable ||
+            parts[i].start_lba + parts[i].sectors - 1 > last_usable)
+            return -1;
+    }
+
+    /* 1. 保护性 MBR (LBA 0) */
+    uint8_t pmbr[SEC];
+    p_zero(pmbr, SEC);
+    uint32_t pmbr_secs = (total_sectors - 1 > 0xFFFFFFFFULL)
+                             ? 0xFFFFFFFFu : (uint32_t)(total_sectors - 1);
+    fill_mbr_slot(pmbr + 446, 0, 0xEEu, 1u, pmbr_secs);
+    pmbr[510] = 0x55;
+    pmbr[511] = 0xAA;
+    if (wr(ctx, 0, pmbr) < 0) return -1;
+
+    /* 2. 构造 128 个 GPT 分区项 (128 * 128B = 16384B = 32 扇区) 并计算表项 CRC */
+    static uint8_t entries[32 * SEC];
+    p_zero(entries, sizeof(entries));
+    for (int i = 0; i < count; i++) {
+        uint8_t *e = entries + i * 128;
+        gpt_type_guid_for(&parts[i], e + 0);
+        gpt_unique_guid((uint32_t)(i + 1), e + 16);
+        put_le64(e + 32, parts[i].start_lba);
+        put_le64(e + 40, parts[i].start_lba + parts[i].sectors - 1);
+        uint64_t attrs = (parts[i].type == PART_TYPE_BIOS_BOOT) ? 4ULL : 0ULL;
+        put_le64(e + 48, attrs);
+        gpt_write_name(e + 56, parts[i].name);
+    }
+    uint32_t ent_crc = crc32(entries, sizeof(entries));
+
+    /* 写入主分区项阵列 (LBA 2..33) 与备份分区项阵列 (total-33 .. total-2) */
+    for (uint32_t s = 0; s < 32; s++) {
+        if (wr(ctx, 2ULL + s, entries + s * SEC) < 0) return -1;
+        if (wr(ctx, (total_sectors - 33ULL) + s, entries + s * SEC) < 0) return -1;
+    }
+
+    /* 3. 写入主 GPT 头 (LBA 1) 与备份 GPT 头 (total - 1) */
+    uint8_t disk_guid[16];
+    gpt_unique_guid(0x48424F53u, disk_guid);
+    for (int is_bak = 0; is_bak < 2; is_bak++) {
+        uint8_t hdr[SEC];
+        p_zero(hdr, SEC);
+        const char sig[8] = {'E','F','I',' ','P','A','R','T'};
+        p_copy(hdr, sig, 8);
+        put_le32(hdr + 8, 0x00010000u);   /* Revision 1.0 */
+        put_le32(hdr + 12, 92u);          /* HeaderSize */
+        put_le64(hdr + 24, is_bak ? (total_sectors - 1) : 1ULL);
+        put_le64(hdr + 32, is_bak ? 1ULL : (total_sectors - 1));
+        put_le64(hdr + 40, first_usable);
+        put_le64(hdr + 48, last_usable);
+        p_copy(hdr + 56, disk_guid, 16);
+        put_le64(hdr + 72, is_bak ? (total_sectors - 33ULL) : 2ULL);
+        put_le32(hdr + 80, 128u);
+        put_le32(hdr + 84, 128u);
+        put_le32(hdr + 88, ent_crc);
+        uint32_t hcrc = crc32(hdr, 92u);
+        put_le32(hdr + 16, hcrc);
+        if (wr(ctx, is_bak ? (total_sectors - 1) : 1ULL, hdr) < 0) return -1;
+    }
+    return 0;
+}
+
+static void set_plan_name(partition_plan_entry_t *e, const char *s) {
+    int i = 0;
+    for (; i < PART_NAME_MAX - 1 && s && s[i]; i++) e->name[i] = s[i];
+    e->name[i] = 0;
+}
+
+static int str_eq_local(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) { if (*a != *b) return 0; a++; b++; }
+    return *a == 0 && *b == 0;
+}
+
+int partition_make_auto_layout(uint8_t scheme, uint64_t total_sectors,
+                               const char *root_fs,
+                               uint32_t root_mib, uint32_t swap_mib, uint32_t home_mib,
+                               int with_esp,
+                               partition_plan_entry_t *out, int max_out) {
+    if (!out || max_out < 1 || total_sectors < 8192) return -1;
+    p_zero(out, (uint32_t)max_out * (uint32_t)sizeof(*out));
+
+    int n = 0;
+    uint64_t cur = 2048;
+    uint64_t end_limit = (scheme == PART_SCHEME_GPT && total_sectors > 64)
+                             ? ((total_sectors - 34) & ~2047ULL)
+                             : total_sectors;
+    if (end_limit <= cur + 4096) end_limit = (scheme == PART_SCHEME_GPT) ? (total_sectors - 34) : total_sectors;
+
+    /* GPT 上固定在 LBA 34..2047 放 1007KiB BIOS Boot 分区，确保 Legacy BIOS GRUB 与 UEFI 可并存 */
+    if (scheme == PART_SCHEME_GPT && n < max_out) {
+        partition_plan_entry_t *bb = &out[n++];
+        bb->start_lba = 34;
+        bb->sectors = 2048 - 34;
+        bb->type = PART_TYPE_BIOS_BOOT;
+        bb->bootable = 0;
+        set_plan_name(bb, "BIOS Boot");
+    }
+
+    if (with_esp && n < max_out && end_limit > cur + (64ULL * 2048ULL)) {
+        uint64_t esp_secs = 64ULL * 2048ULL; /* 64 MiB ESP */
+        partition_plan_entry_t *e = &out[n++];
+        e->start_lba = cur;
+        e->sectors = esp_secs;
+        e->type = PART_TYPE_ESP;
+        e->bootable = 0;
+        set_plan_name(e, "EFI System");
+        cur += esp_secs;
+    }
+
+    uint64_t swap_secs = (swap_mib > 0) ? ((uint64_t)swap_mib * 2048ULL) : 0;
+    if (swap_secs > 0 && cur + swap_secs + 16384ULL >= end_limit) swap_secs = 0;
+
+    uint64_t avail_for_fs = (end_limit > cur + swap_secs) ? (end_limit - cur - swap_secs) : 0;
+    uint64_t root_secs = (root_mib > 0) ? ((uint64_t)root_mib * 2048ULL) : 0;
+    uint64_t home_secs = (home_mib > 0) ? ((uint64_t)home_mib * 2048ULL) : 0;
+
+    if (root_secs == 0 || root_secs >= avail_for_fs) {
+        if (home_secs > 0 && avail_for_fs > home_secs + 32768ULL) {
+            root_secs = avail_for_fs - home_secs;
+        } else {
+            root_secs = avail_for_fs;
+            home_secs = 0;
+        }
+    } else if (home_secs == 0 && avail_for_fs > root_secs + 8192ULL && root_mib > 0) {
+        home_secs = avail_for_fs - root_secs;
+    } else if (root_secs + home_secs > avail_for_fs) {
+        home_secs = (avail_for_fs > root_secs) ? (avail_for_fs - root_secs) : 0;
+    }
+
+    if (n < max_out && root_secs >= 4096ULL) {
+        partition_plan_entry_t *r = &out[n++];
+        r->start_lba = cur;
+        r->sectors = root_secs;
+        r->type = str_eq_local(root_fs, "fat32") ? PART_TYPE_FAT32_LBA : PART_TYPE_LINUX;
+        r->bootable = 1;
+        set_plan_name(r, "HBOS Root");
+        cur += root_secs;
+    }
+
+    if (home_secs >= 4096ULL && n < max_out) {
+        partition_plan_entry_t *h = &out[n++];
+        h->start_lba = cur;
+        h->sectors = home_secs;
+        h->type = PART_TYPE_LINUX;
+        h->bootable = 0;
+        set_plan_name(h, "HBOS Home");
+        cur += home_secs;
+    }
+
+    if (swap_secs >= 2048ULL && n < max_out) {
+        partition_plan_entry_t *s = &out[n++];
+        s->start_lba = cur;
+        s->sectors = swap_secs;
+        s->type = PART_TYPE_SWAP;
+        s->bootable = 0;
+        set_plan_name(s, "HBOS Swap");
+    }
+
+    return n;
 }
