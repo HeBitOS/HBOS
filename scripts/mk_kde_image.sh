@@ -20,7 +20,7 @@ set -euo pipefail
 
 ROOTFS=build/tmp/kwin_root
 OUT=build/hbos-kde-chromium.img
-IMG_SIZE=${KDE_IMG_SIZE:-3072M}   # disk image size; KDE_IMG_SIZE overrides for tests
+IMG_SIZE=${KDE_IMG_SIZE:-3584M}   # disk image size; KDE_IMG_SIZE overrides for tests
 FS_BLOCK_SIZE=4096
 FS_INODE_SIZE=256
 FS_INODES=131072
@@ -102,11 +102,25 @@ extract_deb() {
 }
 
 copy_tree scripts/kde-rootfs/. "$ROOTFS/"
+if [ -d "$ROOTFS/usr/share/mime/packages" ] && command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database "$ROOTFS/usr/share/mime" >/dev/null 2>&1 || true
+fi
+mkdir -p "$ROOTFS/lib/modules"
+for mod in build/modules/linux_gpu_drm.so build/modules/linux_gpu_drm.hko \
+           build/modules/linux_gpu_virtio.so build/modules/linux_gpu_virtio.hko; do
+    [ -f "$mod" ] && cp -f "$mod" "$ROOTFS/lib/modules/"
+done
 rm -rf "$ROOTFS/opt/apps/io.github.msojocs.bilibili" "$ROOTFS/usr/share/doc/io.github.msojocs.bilibili"
 rm -f "$ROOTFS/usr/bin/bilibili" \
       "$ROOTFS/usr/share/applications/io.github.msojocs.bilibili.desktop" \
-      "$ROOTFS/usr/share/icons/hicolor/scalable/apps/io.github.msojocs.bilibili.svg"
+      "$ROOTFS/usr/share/icons/hicolor/scalable/apps/io.github.msojocs.bilibili.svg" \
+      "$ROOTFS/usr/share/dbus-1/services/org.kde.KSplash.service" \
+      "$ROOTFS/usr/share/dbus-1/services/org.kde.plasma.Notifications.service" \
+      "$ROOTFS/usr/share/dbus-1/services/org.kde.runners.baloo.service"
 chmod 0755 "$ROOTFS/usr/bin/fastfetch" "$ROOTFS/usr/bin/neofetch"
+ln -sfn bash "$ROOTFS/usr/bin/sh"
+rm -rf "$ROOTFS/usr/share/X11/xkb/compiled"
+ln -sfn /tmp/xkb "$ROOTFS/usr/share/X11/xkb/compiled"
 for f in "${REQUIRED[@]}"; do
     [ -e "$ROOTFS/$f" ] || die "KDE rootfs 缺少必需文件: $f"
 done
@@ -116,6 +130,52 @@ done
 [ -d "$ROOTFS/usr/share/icons/breeze_cursors/cursors" ] || die "KDE rootfs 缺少 breeze_cursors 光标主题"
 mkdir -p "$ROOTFS/usr/share/icons/default"
 printf '[Icon Theme]\nInherits=breeze_cursors\n' > "$ROOTFS/usr/share/icons/default/index.theme"
+# Populate essential Breeze SVGs into hicolor/scalable so panel & desktop icons
+# resolve immediately without forcing Qt/KDE to scan all 20k+ files in breeze/.
+if [ -d "$ROOTFS/usr/share/icons/breeze" ]; then
+    _hbos_copy_icon() {
+        local src="$1" dst_dir="$2" name="${3:-}"
+        if [ -f "$ROOTFS/usr/share/icons/breeze/$src" ]; then
+            mkdir -p "$ROOTFS/usr/share/icons/hicolor/scalable/$dst_dir"
+            cp -Lf "$ROOTFS/usr/share/icons/breeze/$src" \
+                "$ROOTFS/usr/share/icons/hicolor/scalable/$dst_dir/${name:-$(basename "$src")}"
+        fi
+    }
+    _hbos_copy_icon places/22/start-here-kde-symbolic.svg places
+    _hbos_copy_icon places/32/start-here-kde.svg places
+    _hbos_copy_icon places/22/start-here-kde-plasma-symbolic.svg places
+    _hbos_copy_icon places/22/start-here-symbolic.svg places
+    _hbos_copy_icon places/32/folder.svg places
+    _hbos_copy_icon places/32/user-desktop.svg places
+    _hbos_copy_icon places/32/user-home.svg places
+    _hbos_copy_icon places/32/user-trash.svg places
+    _hbos_copy_icon devices/64/drive-harddisk.svg devices
+    _hbos_copy_icon devices/22/drive-harddisk-symbolic.svg devices
+    _hbos_copy_icon categories/32/applications-games.svg categories
+    _hbos_copy_icon categories/32/applications-games.svg apps
+    _hbos_copy_icon categories/22/applications-games-symbolic.svg categories
+    _hbos_copy_icon categories/22/applications-games-symbolic.svg apps
+    _hbos_copy_icon apps/48/utilities-terminal.svg apps
+    _hbos_copy_icon apps/22/utilities-terminal-symbolic.svg apps
+    _hbos_copy_icon mimetypes/32/inode-directory.svg mimetypes
+    _hbos_copy_icon mimetypes/22/inode-directory-symbolic.svg mimetypes
+    _hbos_copy_icon mimetypes/32/application-x-desktop.svg mimetypes
+    _hbos_copy_icon mimetypes/32/text-plain.svg mimetypes
+    _hbos_copy_icon mimetypes/32/unknown.svg mimetypes
+    _hbos_copy_icon actions/22/application-menu.svg actions
+    _hbos_copy_icon actions/22/configure.svg actions
+    _hbos_copy_icon actions/22/system-run.svg actions
+    _hbos_copy_icon actions/22/window-close.svg actions
+    _hbos_copy_icon actions/22/window-close-symbolic.svg actions
+    _hbos_copy_icon actions/22/tab-new.svg actions
+    _hbos_copy_icon actions/22/edit-copy.svg actions
+    _hbos_copy_icon actions/22/edit-paste.svg actions
+    _hbos_copy_icon actions/22/edit-find.svg actions
+    _hbos_copy_icon actions/22/view-split-left-right.svg actions
+    _hbos_copy_icon actions/22/view-refresh.svg actions
+    _hbos_copy_icon actions/22/dialog-ok.svg actions
+    _hbos_copy_icon actions/22/dialog-cancel.svg actions
+fi
 printf '[rootfs] KDE Breeze cursor theme active (breeze_cursors)\n'
 if [ -d /usr/share/icons/Adwaita/cursors ]; then
     mkdir -p "$ROOTFS/usr/share/icons"
@@ -253,9 +313,14 @@ FS_BS=$(awk -F': *' '/^Block size/{print $2}' <<<"$SB")
 # ---- 6. embed into MBR disk image -----------------------------------------
 echo "[3/4] 组装 MBR 磁盘镜像..."
 DISK="$WORK/disk.img"
-truncate -s "$IMG_BYTES" "$DISK"
-printf 'label: dos\nstart=%s, type=83\n' "$PART_START_LBA" | sfdisk -q "$DISK"
-dd if="$PART" of="$DISK" bs=1M seek=$((PART_START_LBA * 512 / 1048576)) conv=notrunc status=none
+if truncate -s "$IMG_BYTES" "$DISK" 2>/dev/null; then
+    printf 'label: dos\nstart=%s, type=83\n' "$PART_START_LBA" | sfdisk -q "$DISK"
+    dd if="$PART" of="$DISK" bs=1M seek=$((PART_START_LBA * 512 / 1048576)) conv=notrunc status=none
+else
+    dd if=/dev/zero of="$DISK" bs=1M count=$((PART_START_LBA * 512 / 1048576)) status=none
+    cat "$PART" >> "$DISK"
+    printf 'label: dos\nstart=%s, type=83\n' "$PART_START_LBA" | sfdisk -q "$DISK"
+fi
 
 # Read the partition back out of the finished disk and compare digests: this
 # catches a truncated or misaligned dd, the one way the assembly can silently

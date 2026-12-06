@@ -1,0 +1,29 @@
+#!/usr/bin/bash
+export JAVA_HOME=/usr/lib/jvm/java-25-openjdk
+export HMCL_JAVA_HOME=/usr/lib/jvm/java-25-openjdk
+export PATH="/usr/lib/jvm/java-25-openjdk/bin:$PATH"
+export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/lib/jvm/java-25-openjdk/lib:/usr/lib/jvm/java-25-openjdk/lib/server:${LD_LIBRARY_PATH:-}"
+export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
+export DISPLAY=${DISPLAY:-:0}
+export GDK_BACKEND=x11
+export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland}
+unset MESA_SHADER_CACHE_DISABLE
+export MESA_SHADER_CACHE_DIR=/var/cache/hbos/mesa
+/usr/bin/mkdir -p "$MESA_SHADER_CACHE_DIR" /var/cache/hbos 2>/dev/null || true
+if [ "${HBOS_FORCE_SW:-0}" != "1" ] && grep -q 0x1050 /sys/bus/pci/devices/*/device 2>/dev/null && [ -e /dev/dri/renderD128 ]; then
+    unset LIBGL_ALWAYS_SOFTWARE
+    export GALLIUM_DRIVER=virgl
+    export mesa_glthread=true
+else
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=llvmpipe
+    export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
+    export LP_NATIVE_VECTOR_WIDTH=${LP_NATIVE_VECTOR_WIDTH:-256}
+fi
+export HMCL_JAVA_OPTS="${HMCL_JAVA_OPTS:--Xms128M -Xmx512M -XX:+UseG1GC -XX:+ErrorFileToStdout -Dos.name=Linux -Dprism.order=sw -Dprism.verbose=true -Djavafx.verbose=true -Djavafx.animation.fullspeed=true -Djdk.lang.Process.launchMechanism=FORK -XX:StackShadowPages=32}"
+/usr/bin/mkdir -p "${HOME:-/tmp/home}/.hmcl" 2>/dev/null || true
+[ -e /opt/minecraft/8888/.hmcl/hmcl.json ] && [ ! -e "${HOME:-/tmp/home}/.hmcl/hmcl.json" ] && /usr/bin/cp -f /opt/minecraft/8888/.hmcl/hmcl.json "${HOME:-/tmp/home}/.hmcl/hmcl.json" 2>/dev/null || true
+[ -d /opt/minecraft/8888/.hmcl/dependencies ] && /usr/bin/ln -sfn /opt/minecraft/8888/.hmcl/dependencies "${HOME:-/tmp/home}/.hmcl/dependencies" 2>/dev/null || true
+[ -d /opt/minecraft/8888/.minecraft ] && [ ! -e "${HOME:-/tmp/home}/.minecraft" ] && /usr/bin/ln -sfn /opt/minecraft/8888/.minecraft "${HOME:-/tmp/home}/.minecraft" 2>/dev/null || true
+cd /opt/minecraft/8888 || exit 1
+exec /usr/bin/bash /opt/minecraft/8888/HMCL-3.15.0.346.sh "$@"

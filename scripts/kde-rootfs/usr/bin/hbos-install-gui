@@ -1,0 +1,34 @@
+#!/bin/bash
+# HBOS Archinstall GUI / KDE Launcher
+# Prefers kdialog / Qt wizard if present, falls back to Konsole archinstall TUI.
+set -e
+
+if command -v kdialog >/dev/null 2>&1; then
+    SCHEME=$(kdialog --title "HBOS Archinstall (1/4)" \
+        --radiolist "选择目标磁盘分区表方案：" \
+        "gpt" "GPT (推荐 · 支持 >2TB 及 UEFI/BIOS 混合引导)" on \
+        "mbr" "MBR / DOS (传统兼容模式，支持扩展 EBR)" off 2>/dev/null) || exit 0
+    FS=$(kdialog --title "HBOS Archinstall (2/4)" \
+        --radiolist "选择根分区 '/' 文件系统：" \
+        "ext4" "ext4 (推荐 · Extent + Metadata CRC32C)" on \
+        "xfs" "XFS v5 (高性能大文件 · B+tree)" off \
+        "ext2" "ext2 (经典轻量)" off \
+        "fat32" "FAT32 (跨平台通用)" off 2>/dev/null) || exit 0
+    GPU=$(kdialog --title "HBOS Archinstall (3/4)" \
+        --radiolist "选择 Linux GPU/DRM 驱动包（支持 .so / .hko 热加载）：" \
+        "linux-gpu-drm" "VirGL 3D + DRM 适配驱动 (linux-gpu-drm.so)" on \
+        "linux-gpu-virtio" "VirtIO-GPU KMS 内核模块 (linux-gpu-virtio.hko)" off \
+        "none" "仅基础帧缓冲" off 2>/dev/null) || exit 0
+    HOST=$(kdialog --title "HBOS Archinstall (4/4)" \
+        --inputbox "请输入主机名与安装确认：" "hbos-workstation" 2>/dev/null) || exit 0
+    kdialog --title "HBOS Archinstall" --yesno \
+        "即将执行不可逆格式化与系统写入：\n\n分区表: ${SCHEME}\n文件系统: ${FS}\nGPU 驱动: ${GPU}\n主机名: ${HOST}\n\n确认继续？" 2>/dev/null || exit 0
+    if command -v konsole >/dev/null 2>&1; then
+        exec konsole -e sh -c "echo 'hbos-install --auto --scheme ${SCHEME} --fs ${FS} --gpu ${GPU} --hostname ${HOST} --profile kde'; echo 'Press Enter to close'; read _"
+    fi
+fi
+
+if command -v konsole >/dev/null 2>&1; then
+    exec konsole -e /bin/sh -c "echo '请在 HBOS 内核终端执行: hbos-install --gui (或 hbos-install)'; read _"
+fi
+printf 'Run in HBOS kernel shell: hbos-install --gui (HIVE) or hbos-install (TUI)\n'

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=HBOS System Installer
+Name[zh_CN]=HBOS 系统安装程序
+GenericName=Disk Partitioner & OS Installer
+Comment=GPT/MBR partitioning + ext4/XFS/ext2 + GPU drivers
+Exec=/usr/bin/hbos-install-gui
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Settings;
+StartupNotify=true

@@ -1,0 +1,34 @@
+#!/usr/bin/bash
+export JAVA_HOME=/usr/lib/jvm/java-25-openjdk
+export PATH="/usr/lib/jvm/java-25-openjdk/bin:$PATH"
+export LD_LIBRARY_PATH="/opt/minecraft/8888/.minecraft/versions/Fabulously Optimized/natives-linux-x86_64:/usr/lib/x86_64-linux-gnu:/usr/lib/jvm/java-25-openjdk/lib:/usr/lib/jvm/java-25-openjdk/lib/server:${LD_LIBRARY_PATH:-}"
+export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
+export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland}
+unset MESA_SHADER_CACHE_DISABLE
+export MESA_SHADER_CACHE_DIR=/var/cache/hbos/mesa
+/usr/bin/mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || true
+if [ "${HBOS_FORCE_SW:-0}" != "1" ] && grep -q 0x1050 /sys/bus/pci/devices/*/device 2>/dev/null && [ -e /dev/dri/renderD128 ]; then
+    unset LIBGL_ALWAYS_SOFTWARE
+    export GALLIUM_DRIVER=virgl
+    export mesa_glthread=true
+    export vblank_mode=0
+    export MESA_NO_ERROR=1
+else
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=llvmpipe
+    export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
+    export LP_NATIVE_VECTOR_WIDTH=${LP_NATIVE_VECTOR_WIDTH:-256}
+fi
+cd "/opt/minecraft/8888/.minecraft/versions/Fabulously Optimized" || exit 1
+exec /usr/lib/jvm/java-25-openjdk/bin/java \
+    -Dos.name=Linux \
+    -XX:+ErrorFileToStdout \
+    -XX:MaxGCPauseMillis=25 \
+    -XX:+ParallelRefProcEnabled \
+    -XX:+UnlockExperimentalVMOptions \
+    -XX:G1NewSizePercent=25 \
+    -XX:G1MaxNewSizePercent=50 \
+    -XX:G1ReservePercent=15 \
+    -XX:InitiatingHeapOccupancyPercent=20 \
+    -XX:+UseStringDeduplication \
+    @"/opt/minecraft/8888/.minecraft/versions/Fabulously Optimized/mc.args" "$@"

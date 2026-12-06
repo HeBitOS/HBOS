@@ -1,0 +1,17 @@
+#!/usr/bin/bash
+
+cyan='\033[38;2;80;220;255m'
+blue='\033[38;2;105;150;255m'
+orange='\033[38;2;255;155;90m'
+label='\033[1;38;2;115;205;255m'
+muted='\033[38;2;135;145;165m'
+reset='\033[0m'
+
+printf '\n'
+printf "${cyan}  ██╗  ██╗██████╗  ██████╗ ███████╗${reset}   ${orange}HBOS${reset} ${muted}HeBitOS${reset}\n"
+printf "${cyan}  ██║  ██║██╔══██╗██╔═══██╗██╔════╝${reset}   ${label}OS${reset}       HBOS\n"
+printf "${blue}  ███████║██████╔╝██║   ██║███████╗${reset}   ${label}Kernel${reset}   0.2-beta1-pre1-gui.1\n"
+printf "${blue}  ██╔══██║██╔══██╗██║   ██║╚════██║${reset}   ${label}Host${reset}     hbos-vm\n"
+printf "${blue}  ██║  ██║██████╔╝╚██████╔╝███████║${reset}   ${label}Arch${reset}     x86_64\n"
+printf "${blue}  ╚═╝  ╚═╝╚═════╝  ╚═════╝ ╚══════╝${reset}   ${label}Desktop${reset}  KDE Plasma 6\n"
+printf "${muted}  Plasma 6  ·  x86_64  ·  64-bit${reset}          ${label}Shell${reset}    bash\n\n"

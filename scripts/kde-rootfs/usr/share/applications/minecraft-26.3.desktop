@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Minecraft 26.3
+GenericName=Minecraft
+Comment=Fabulously Optimized 15.0.0-beta.5 (Minecraft 26.3, Native Wayland)
+Exec=/usr/bin/minecraft-26.3-direct
+Icon=applications-games
+Path=/opt/minecraft/8888
+Terminal=false
+Categories=Game;
+StartupNotify=true
