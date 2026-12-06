@@ -262,8 +262,8 @@ C_SRCS = \
 	$(SRC_DIR)/ipc.c \
 	$(SRC_DIR)/pci.c \
 	$(SRC_DIR)/net/net.c \
-	$(SRC_DIR)/net/linux_stack.c \
-	$(SRC_DIR)/net/linux_stack_module.c \
+	$(SRC_DIR)/net/accept_queue.c \
+	$(SRC_DIR)/net/stack_module.c \
 	$(SRC_DIR)/net_virtio.c \
 	$(SRC_DIR)/net/nic_r8169.c \
 	$(SRC_DIR)/tls.c \
@@ -1274,7 +1274,7 @@ hpt-upstream-test: | $(BUILD_DIR)
 
 server-primitives-test: | $(BUILD_DIR)
 	$(CC) -O2 -Wall -Wextra -Isrc -Isrc/net -Itests/host -include tests/host/hbos_shim.h \
-		tests/host/test_server_primitives.c src/net/linux_stack.c \
+		tests/host/test_server_primitives.c src/net/accept_queue.c \
 		tests/host/hbos_string_wrap.c -o $(BUILD_DIR)/test_server_primitives
 	$(BUILD_DIR)/test_server_primitives
 

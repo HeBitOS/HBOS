@@ -24,7 +24,7 @@
 #include "graphics/graphics.h"   /* console_puts/console_putchar：IPC 诊断日志 */
 #include "smp.h"
 #include "net.h"
-#include "net/linux_stack.h"
+#include "net/accept_queue.h"
 #include "sys/stat.h"
 #include "string.h"
 #include "unistd.h"
@@ -108,7 +108,7 @@
 #define UNIX_SOCKET_BUFFER 65536U
 #define UNIX_SOCKET_BUFFER_MASK (UNIX_SOCKET_BUFFER - 1U)
 #define UNIX_SOCKET_BUFFER_PAGES (UNIX_SOCKET_BUFFER / 4096U)
-#define UNIX_SOCKET_BACKLOG LINUX_NET_ACCEPT_QUEUE_CAPACITY
+#define HBOS_SOCKET_BACKLOG HBOS_ACCEPT_QUEUE_CAPACITY
 //HBOS 这套 Unix socket 实现自己的资源上限
 
 #define UNIX_PATH_MAX 108
@@ -223,7 +223,7 @@ typedef struct {
     uint32_t read_position;
     uint32_t write_position;
     uint32_t receive_count;
-    linux_net_accept_queue_t pending;
+    hbos_accept_queue_t pending;
     unix_rights_message_t rights[UNIX_RIGHTS_QUEUE];
     uint8_t rights_read;
     uint8_t rights_write;
@@ -1561,7 +1561,7 @@ static unix_socket_slot_t *unix_slot_alloc(int type, int flags) {
     for (int i = 0; i < UNIX_SOCKET_SLOTS; i++) {
         if (unix_socket_slots[i].used) continue;
         memset(&unix_socket_slots[i], 0, sizeof(unix_socket_slots[i]));
-        linux_net_accept_queue_init(&unix_socket_slots[i].pending);
+        hbos_accept_queue_init(&unix_socket_slots[i].pending);
         unix_socket_slots[i].used = 1;
         unix_socket_slots[i].type = type;
         unix_socket_slots[i].flags = flags;
@@ -1577,8 +1577,8 @@ static unix_socket_slot_t *unix_slot_alloc(int type, int flags) {
 
 static void unix_slot_reset(unix_socket_slot_t *slot) {
     if (!slot) return;
-    uint16_t pending_list[LINUX_NET_ACCEPT_QUEUE_CAPACITY];
-    int pending_cnt = 0;
+    uint16_t pending_slots[HBOS_ACCEPT_QUEUE_CAPACITY];
+    int pending_count = 0;
     unix_rights_message_t rights_list[UNIX_RIGHTS_QUEUE];
     int rights_cnt = 0;
     uint8_t *ring = NULL;
@@ -1612,9 +1612,9 @@ static void unix_slot_reset(unix_socket_slot_t *slot) {
         }
     }
     uint16_t pend;
-    while (pending_cnt < (int)LINUX_NET_ACCEPT_QUEUE_CAPACITY &&
-           linux_net_accept_queue_pop(&slot->pending, &pend) == 0) {
-        pending_list[pending_cnt++] = pend;
+    while (pending_count < (int)HBOS_ACCEPT_QUEUE_CAPACITY &&
+           hbos_accept_queue_pop(&slot->pending, &pend) == 0) {
+        pending_slots[pending_count++] = pend;
     }
     while (slot->rights_count && rights_cnt < UNIX_RIGHTS_QUEUE) {
         rights_list[rights_cnt++] = slot->rights[slot->rights_read];
@@ -1631,8 +1631,8 @@ static void unix_slot_reset(unix_socket_slot_t *slot) {
 
     if (ring)
         pmm_free_blocks((uint64_t)(uintptr_t)ring, UNIX_SOCKET_BUFFER_PAGES);
-    for (int p = 0; p < pending_cnt; p++)
-        unix_slot_reset(&unix_socket_slots[pending_list[p]]);
+    for (int p = 0; p < pending_count; p++)
+        unix_slot_reset(&unix_socket_slots[pending_slots[p]]);
     for (int r = 0; r < rights_cnt; r++) {
         unix_rights_message_t *message = &rights_list[r];
         for (uint8_t i = 0; i < message->count; i++)
@@ -1822,7 +1822,7 @@ static uint32_t fd_ready_mask_depth(task_t *task, int fd, uint32_t depth) {
         unix_socket_slot_t *slot = unix_for_fd(task, fd);
         if (!slot) return LINUX_POLLERR;
         if (slot->listening) {
-            uint32_t pending = linux_net_accept_queue_count(&slot->pending);
+            uint32_t pending = hbos_accept_queue_count(&slot->pending);
             if (slot->bind_any && net_tcp_listen_ready(slot->local_port))
                 return LINUX_POLLIN;
             return pending ? LINUX_POLLIN : 0;
@@ -2855,7 +2855,7 @@ int linux_compat_epoll_wait(int epfd, linux_epoll_event_t *events,
                     if (watched_socket && watched_socket->listening) {
                         if (watched_socket->bind_any) has_net = 1;
                         listener_ready =
-                            linux_net_accept_queue_count(&watched_socket->pending) > 0 ||
+                            hbos_accept_queue_count(&watched_socket->pending) > 0 ||
                             (watched_socket->bind_any &&
                              net_tcp_listen_ready(watched_socket->local_port));
                     }
@@ -3359,8 +3359,8 @@ int linux_compat_unix_listen(int fd, int backlog) {
     if (slot->peer >= 0) return compat_set_errno(EINVAL);
     if (backlog < 0) return compat_set_errno(EINVAL);
     if (backlog == 0) backlog = 1;
-    if (backlog > (int)UNIX_SOCKET_BACKLOG) backlog = (int)UNIX_SOCKET_BACKLOG;
-    linux_net_accept_queue_set_limit(&slot->pending, (uint16_t)backlog);
+    if (backlog > (int)HBOS_SOCKET_BACKLOG) backlog = (int)HBOS_SOCKET_BACKLOG;
+    hbos_accept_queue_set_limit(&slot->pending, (uint16_t)backlog);
     slot->listening = 1;
     if (slot->bind_any && net_primary_ip() != 0)
         (void)net_tcp_listen(slot->local_port);
@@ -3422,7 +3422,7 @@ int linux_compat_unix_connect(int fd, const void *address, size_t length) {
     client->peer = server_index;
     client->peer_port = listener->local_port;
     server->peer = client_index;
-    if (linux_net_accept_queue_push(&listener->pending,
+    if (hbos_accept_queue_push(&listener->pending,
                                     (uint16_t)server_index) < 0) {
         spinlock_release(&unix_slot_lock);
         client->peer = -1;
@@ -3441,7 +3441,7 @@ int linux_compat_unix_accept(int fd, void *address, uint32_t *length) {
     if (!listener->listening) return compat_set_errno(EINVAL);
 
     uint16_t queued_slot;
-    while (linux_net_accept_queue_pop(&listener->pending, &queued_slot) < 0) {
+    while (hbos_accept_queue_pop(&listener->pending, &queued_slot) < 0) {
         fd_entry_t *entry = compat_fd(compat_task(), fd);
         if ((entry && (entry->flags & O_NONBLOCK)) ||
             (listener->flags & LINUX_SOCK_NONBLOCK))
@@ -3451,7 +3451,7 @@ int linux_compat_unix_accept(int fd, void *address, uint32_t *length) {
     }
     int server_index = (int)queued_slot;
     __atomic_fetch_add(&listener->in_seq, 1, __ATOMIC_RELEASE);
-    uint32_t pending = linux_net_accept_queue_count(&listener->pending);
+    uint32_t pending = hbos_accept_queue_count(&listener->pending);
     if (listener->local_port == 443)
         bili_listener_debug("accept", -1, fd, server_index,
                             pending, 0,

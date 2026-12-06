@@ -1,12 +1,12 @@
 /* tests/host/test_server_primitives.c — Host unit tests for Wave 3 server primitives.
  *
- * Tests the real kernel implementation in src/net/linux_stack.c plus ring-buffer
+ * Tests the real kernel implementation in src/net/accept_queue.c plus ring-buffer
  * wrap-around math and SO_REUSEPORT round-robin distribution invariants. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "linux_stack.h"
+#include "accept_queue.h"
 
 void spinlock_init(spinlock_t *lock) {
     if (!lock) return;
@@ -33,67 +33,67 @@ static void check(int cond, const char *what, uint64_t got, uint64_t want) {
 }
 
 static void test_accept_queue_capacity_and_u16_slots(void) {
-    linux_net_accept_queue_t q;
-    linux_net_accept_queue_init(&q);
+    hbos_accept_queue_t q;
+    hbos_accept_queue_init(&q);
 
-    check(LINUX_NET_ACCEPT_QUEUE_CAPACITY == 128,
+    check(HBOS_ACCEPT_QUEUE_CAPACITY == 128,
           "accept queue capacity == 128",
-          LINUX_NET_ACCEPT_QUEUE_CAPACITY, 128);
-    check(linux_net_accept_queue_count(&q) == 0,
+          HBOS_ACCEPT_QUEUE_CAPACITY, 128);
+    check(hbos_accept_queue_count(&q) == 0,
           "initial accept queue count == 0",
-          linux_net_accept_queue_count(&q), 0);
+          hbos_accept_queue_count(&q), 0);
 
     for (uint16_t i = 0; i < 128; i++) {
         uint16_t slot = (uint16_t)(300U + i);
-        int rc = linux_net_accept_queue_push(&q, slot);
+        int rc = hbos_accept_queue_push(&q, slot);
         if (rc != 0) {
             check(0, "push within 128 capacity succeeded", (uint64_t)rc, 0);
             break;
         }
     }
-    check(linux_net_accept_queue_count(&q) == 128,
+    check(hbos_accept_queue_count(&q) == 128,
           "count after 128 pushes == 128",
-          linux_net_accept_queue_count(&q), 128);
-    check(linux_net_accept_queue_push(&q, 500) == -1,
+          hbos_accept_queue_count(&q), 128);
+    check(hbos_accept_queue_push(&q, 500) == -1,
           "129th push rejected when full", 0, 1);
 
     for (uint16_t i = 0; i < 128; i++) {
         uint16_t slot = 0;
-        int rc = linux_net_accept_queue_pop(&q, &slot);
+        int rc = hbos_accept_queue_pop(&q, &slot);
         if (rc != 0 || slot != (uint16_t)(300U + i)) {
             check(0, "FIFO pop matches >256 u16 slot", slot, (uint64_t)(300U + i));
             break;
         }
     }
-    check(linux_net_accept_queue_count(&q) == 0,
+    check(hbos_accept_queue_count(&q) == 0,
           "count after 128 pops == 0",
-          linux_net_accept_queue_count(&q), 0);
+          hbos_accept_queue_count(&q), 0);
 
     uint16_t empty_slot = 0xBEEFU;
-    check(linux_net_accept_queue_pop(&q, &empty_slot) == -1,
+    check(hbos_accept_queue_pop(&q, &empty_slot) == -1,
           "pop on empty queue returns -1", 0, 1);
 }
 
 static void test_accept_queue_wraparound_and_limits(void) {
-    linux_net_accept_queue_t q;
-    linux_net_accept_queue_init(&q);
+    hbos_accept_queue_t q;
+    hbos_accept_queue_init(&q);
 
     /* Advance read/write cursors across 450 cycles (multiple 128-entry wraps). */
     for (uint32_t cycle = 0; cycle < 450; cycle++) {
         uint16_t base = (uint16_t)(260U + (cycle % 200U));
         for (uint16_t j = 0; j < 7; j++) {
-            int rc = linux_net_accept_queue_push(&q, (uint16_t)(base + j));
+            int rc = hbos_accept_queue_push(&q, (uint16_t)(base + j));
             if (rc != 0) {
                 check(0, "wrap cycle push succeeds", (uint64_t)rc, 0);
                 return;
             }
         }
-        check(linux_net_accept_queue_count(&q) == 7,
+        check(hbos_accept_queue_count(&q) == 7,
               "wrap cycle batch count == 7",
-              linux_net_accept_queue_count(&q), 7);
+              hbos_accept_queue_count(&q), 7);
         for (uint16_t j = 0; j < 7; j++) {
             uint16_t got = 0;
-            int rc = linux_net_accept_queue_pop(&q, &got);
+            int rc = hbos_accept_queue_pop(&q, &got);
             if (rc != 0 || got != (uint16_t)(base + j)) {
                 check(0, "wrap cycle FIFO order preserved", got,
                       (uint64_t)(base + j));
@@ -101,26 +101,26 @@ static void test_accept_queue_wraparound_and_limits(void) {
             }
         }
     }
-    check(linux_net_accept_queue_count(&q) == 0 && q.read == q.write,
+    check(hbos_accept_queue_count(&q) == 0 && q.read == q.write,
           "wrap cycle ends empty with read == write",
           q.read, q.write);
 
     /* Limit enforcement and upper clamp > 128. */
-    linux_net_accept_queue_set_limit(&q, 16);
+    hbos_accept_queue_set_limit(&q, 16);
     check(q.limit == 16, "limit set to 16", q.limit, 16);
     for (uint16_t i = 0; i < 16; i++) {
-        if (linux_net_accept_queue_push(&q, (uint16_t)(280U + i)) != 0) {
+        if (hbos_accept_queue_push(&q, (uint16_t)(280U + i)) != 0) {
             check(0, "push up to limit 16 succeeds", i, 16);
             break;
         }
     }
-    check(linux_net_accept_queue_push(&q, 400) == -1,
+    check(hbos_accept_queue_push(&q, 400) == -1,
           "17th push rejected under limit 16", 0, 1);
 
-    linux_net_accept_queue_set_limit(&q, 512);
-    check(q.limit == LINUX_NET_ACCEPT_QUEUE_CAPACITY,
+    hbos_accept_queue_set_limit(&q, 512);
+    check(q.limit == HBOS_ACCEPT_QUEUE_CAPACITY,
           "limit > 128 clamped to 128",
-          q.limit, LINUX_NET_ACCEPT_QUEUE_CAPACITY);
+          q.limit, HBOS_ACCEPT_QUEUE_CAPACITY);
 }
 
 static void test_erms_ring_wraparound_math(void) {

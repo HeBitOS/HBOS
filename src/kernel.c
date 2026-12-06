@@ -232,9 +232,9 @@ void kmain(void *mbi) {
     int_enable();
     net_init();
     {
-        extern int linux_net_stack_load(void);
-        if (linux_net_stack_load() < 0)
-            serial_print("[MODULE] linux-net-stack load failed\n");
+        extern int hbos_net_stack_load(void);
+        if (hbos_net_stack_load() < 0)
+            serial_print("[MODULE] hbos-net-stack load failed\n");
     }
     serial_print_tick("net_init");
     /* 静态配置 IPv4（QEMU user-net 的固定约定）：
