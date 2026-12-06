@@ -78,9 +78,11 @@ struct vfs_node {
     uint32_t uid;               /**< 属主用户 ID */
     uint32_t gid;               /**< 属主组 ID */
     uint32_t mode;              /**< 权限位（含 S_IFMT 类型位） */
+    uint64_t rdev;              /**< 设备号 (makedev) */
 };
 
 int vfs_init(void);             /**< 初始化 VFS 层 */
+void vfs_note_symlink(void);    /**< 登记外部（devfs）符号链接存在，启用路径展开 */
 int vfs_resolve_path(const char *cwd, const char *path, char *out, uint32_t cap);
 vfs_node_t *vfs_lookup(const char *path); /**< 查找节点并跟随符号链接 */
 vfs_node_t *vfs_lookup_nofollow(const char *path); /**< 不跟随最终符号链接 */
@@ -108,6 +110,7 @@ int vfs_opendir(const char *path);
 int vfs_readdir(const char *path, char *name, uint32_t *type);
 int vfs_readdir_at(const char *path, uint32_t index, char *name, uint32_t *type);
 int vfs_closedir(const char *path);
+int vfs_resolve_symlinks(const char *path, char *out, uint32_t cap); /**< 展开路径中的所有符号链接 */
 
 /**
  * @brief 全局文件系统临界区（可重入，按 task 识别持有者）。

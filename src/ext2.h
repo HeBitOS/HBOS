@@ -1,6 +1,6 @@
 /**
  * @file    ext2.h
- * @brief   导出 55 个接口（1 类型 / 29 宏 / 25 函数）
+ * @brief   导出 58 个接口（1 类型 / 29 宏 / 28 函数）
  *
  * @layer   drivers
  * @owner   src/
@@ -58,6 +58,9 @@
  *         ext2_rmdir          删除空目录（非空返 -ENOTEMPTY）
  *         ext2_rename         改名/移动目录项（-EEXIST/-ENOTEMPTY/-EISDIR）
  *         ext2_sync           同步并置"干净卸载"标记（只读卷为 no-op）
+ *         ext2_format         在指定 LBA 范围格式化标准 ext2 文件系统
+ *         ext4_mount          以完整读写模式挂载 ext4 分区
+ *         ext4_format         在指定 LBA 范围格式化标准 ext4 文件系统
  */
 #ifndef HBOS_EXT2_H
 #define HBOS_EXT2_H
@@ -76,11 +79,15 @@
 #define EXT2_INCOMPAT_FILETYPE  0x0002u  /* 目录项第 7 字节是 file_type */
 #define EXT2_INCOMPAT_META_BG   0x0010u  /* 组描述符在元块组里，read_bgd 不适用 */
 /* RO_COMPAT：只影响"能不能安全写"，读路径不受影响 */
+#define EXT2_RO_COMPAT_HUGE_FILE     0x0008u
 #define EXT2_RO_COMPAT_GDT_CSUM      0x0010u
+#define EXT2_RO_COMPAT_DIR_NLINK     0x0020u
+#define EXT2_RO_COMPAT_EXTRA_ISIZE   0x0040u
 #define EXT2_RO_COMPAT_METADATA_CSUM 0x0400u
 /* INCOMPAT：改变"数据放在哪"或"目录项怎么编码"，读不了就必须拒绝挂载 */
 #define EXT2_INCOMPAT_EA_INODE     0x0400u
 #define EXT2_INCOMPAT_DIRDATA      0x1000u
+#define EXT2_INCOMPAT_CSUM_SEED    0x2000u
 #define EXT2_INCOMPAT_INLINE_DATA  0x8000u
 #define EXT2_INCOMPAT_ENCRYPT      0x10000u
 #define EXT2_EXTENTS_FL         0x00080000u  /* inode i_flags: i_block 是 extent 树 */
@@ -208,14 +215,19 @@ typedef struct {
     uint32_t block_group_count;
     uint32_t partition_lba;
     uint32_t feature_incompat;   /* 用于判断 extent / 64bit 布局 */
+    uint32_t feature_ro_compat;  /* 用于判断 metadata_csum 等只读兼容特性 */
     uint32_t desc_size;          /* 组描述符大小：32 或 64 */
+    uint32_t csum_seed;          /* ext4 metadata_csum 种子 */
     int      read_only;          /* ext4 布局：只允许读，写入会破坏 extent */
     int      has_filetype;       /* INCOMPAT_FILETYPE：目录项第 7 字节是 file_type */
+    int      has_metadata_csum;  /* EXT2_RO_COMPAT_METADATA_CSUM */
     int mounted;
 } ext2_fs_t;
 
 /* Read */
 int ext2_mount(uint32_t partition_lba, ext2_fs_t *fs);
+/** 以完整读写模式挂载 ext2/ext3-clean/ext4 卷（支持 extent 写入与 metadata_csum）。 */
+int ext4_mount(uint32_t partition_lba, ext2_fs_t *fs);
 /** 最近一次挂载失败原因（静态字符串），成功时为 "ok"。 */
 const char *ext2_last_error(void);
 int ext2_read_inode(ext2_fs_t *fs, uint32_t inode_num, ext2_inode_t *inode);
@@ -281,5 +293,14 @@ int ext2_rmdir(ext2_fs_t *fs, uint32_t dir_ino, const char *name);
  */
 int ext2_rename(ext2_fs_t *fs, uint32_t old_dir, const char *old_name,
                 uint32_t new_dir, const char *new_name, int replace);
+
+/** 在指定 LBA 分区范围内格式化标准 rev-1 ext2 文件系统（4 KiB 块）。 */
+int ext2_format(uint32_t partition_lba, uint32_t total_sectors,
+                const char *volume_label);
+
+/** 在指定 LBA 分区范围内格式化标准 ext4 文件系统（extents + 64bit + 256B inode + metadata_csum）。 */
+int ext4_format(uint32_t partition_lba, uint32_t total_sectors,
+                const char *volume_label);
+
 
 #endif

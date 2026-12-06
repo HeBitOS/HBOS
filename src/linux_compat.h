@@ -93,6 +93,7 @@
  *         linux_compat_timerfd_gettime  （待补）
  *         linux_compat_signalfd         （待补）
  *         linux_compat_signalfd_consume  （待补）
+ *         linux_compat_epoll_notify     唤醒等待事件驱动 I/O 的 epoll 任务
  */
 #ifndef HBOS_LINUX_COMPAT_H
 #define HBOS_LINUX_COMPAT_H
@@ -288,6 +289,7 @@ void linux_compat_shm_update(struct vfs_node *node, uint32_t offset,
                              const void *data, uint32_t count);
 void linux_compat_shm_unmap(struct vfs_node *node, uint64_t backing_offset,
                             uint64_t bytes);
+void linux_compat_shm_invalidate(struct vfs_node *node);
 
 int linux_compat_timerfd_create(int clockid, int flags);
 int linux_compat_timerfd_settime(int fd, int flags,
@@ -296,5 +298,6 @@ int linux_compat_timerfd_gettime(int fd, void *curr_value);
 
 int linux_compat_signalfd(int fd, const void *sigset_ptr, int flags);
 int linux_compat_signalfd_consume(struct task *task, int sig);
+void linux_compat_epoll_notify(void);
 
 #endif /* HBOS_LINUX_COMPAT_H */

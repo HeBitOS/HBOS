@@ -40,11 +40,8 @@ struct hostent *gethostbyname(const char *name) {
     if (n >= sizeof(h_name_buf)) n = sizeof(h_name_buf) - 1;
     memcpy(h_name_buf, name, n);
     h_name_buf[n] = 0;
-    /* 网络字节序 IP（与 socket/connect 期望一致） */
-    h_addr_buf[0] = (char)((ip >> 24) & 0xFF);
-    h_addr_buf[1] = (char)((ip >> 16) & 0xFF);
-    h_addr_buf[2] = (char)((ip >> 8) & 0xFF);
-    h_addr_buf[3] = (char)(ip & 0xFF);
+    /* net_dns_resolve 已返回网络字节序 IPv4，直接拷贝即可 */
+    memcpy(h_addr_buf, &ip, 4);
     h_aliases[0] = NULL;
     h_addr_list[0] = h_addr_buf;
     h_addr_list[1] = NULL;

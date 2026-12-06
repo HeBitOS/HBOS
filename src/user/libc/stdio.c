@@ -265,8 +265,9 @@ static int _vsnprintf_core(char *buf, size_t n, const char *fmt, va_list ap) {
             if (precision < 0) precision = -1;
         }
         int lcount = 0;
-        if (*fmt == 'l') { fmt++; lcount++; }
-        if (*fmt == 'l') { fmt++; lcount++; }
+        if (*fmt == 'l') { fmt++; lcount++; if (*fmt == 'l') { fmt++; lcount++; } }
+        else if (*fmt == 'z' || *fmt == 't' || *fmt == 'j') { fmt++; lcount = 1; }
+        else if (*fmt == 'h') { fmt++; if (*fmt == 'h') fmt++; }
 
         switch (*fmt) {
         case 's': {

@@ -30,6 +30,7 @@
 #include "unistd.h"
 
 #define LINUX_EVENT_SLOTS 512 //最多同时管理多少个 eventfd 对象
+#define LINUX_POLLRDHUP 0x2000U
 /* 系统级槽位上限。这些表是**全局**的（不是每进程），Chromium 多进程 +
  * 每线程一个 MessagePump 会同时开很多 epoll/timerfd；原值 8 太小，
  * 实测多进程截图时 message_pump_epoll.cc:143 直接
@@ -43,6 +44,9 @@
 
 #define LINUX_FUTEX_WAIT 0 
 #define LINUX_FUTEX_WAKE 1 
+#define LINUX_FUTEX_REQUEUE 3
+#define LINUX_FUTEX_CMP_REQUEUE 4
+#define LINUX_FUTEX_WAKE_OP 5
 #define LINUX_FUTEX_WAIT_BITSET 9 
 #define LINUX_FUTEX_WAKE_BITSET 10 
 #define LINUX_FUTEX_CLOCK_REALTIME 256 
@@ -100,8 +104,10 @@
  * 耗尽后 socketpair 返回 ENFILE，子进程的 IPC 通道直接建不起来，现象是
  * "Terminating current process after 15 seconds with no connection"。
  * 每个 slot 约 4.5KB（主要是 receive[4096]），64 个约 276KB。 */
-#define UNIX_SOCKET_SLOTS 256
-#define UNIX_SOCKET_BUFFER 4096
+#define UNIX_SOCKET_SLOTS 512
+#define UNIX_SOCKET_BUFFER 65536U
+#define UNIX_SOCKET_BUFFER_MASK (UNIX_SOCKET_BUFFER - 1U)
+#define UNIX_SOCKET_BUFFER_PAGES (UNIX_SOCKET_BUFFER / 4096U)
 #define UNIX_SOCKET_BACKLOG LINUX_NET_ACCEPT_QUEUE_CAPACITY
 //HBOS 这套 Unix socket 实现自己的资源上限
 
@@ -130,7 +136,7 @@
 //Linux memfd_create() 兼容
 
 #define LINUX_INOTIFY_SLOTS 32
-#define LINUX_INOTIFY_WATCHES 16
+#define LINUX_INOTIFY_WATCHES 256
 #define LINUX_INOTIFY_EVENTS 32
 #define LINUX_INOTIFY_NAME_MAX 256
 
@@ -182,8 +188,9 @@ typedef struct {
 typedef struct {
     int used;
     uint32_t refs;
+    int watch_count;
     spinlock_t watch_lock;
-    epoll_watch_t watches[LINUX_EPOLL_WATCHES];
+    epoll_watch_t *watches;
 } epoll_slot_t;
 
 typedef struct {
@@ -191,13 +198,9 @@ typedef struct {
     int woken;
     uint32_t task_id;
     uint32_t bitset;
-} futex_waiter_t;
-
-typedef struct {
     uint32_t *address;
     uint64_t pml4;
-    futex_waiter_t waiters[MAX_TASKS];
-} futex_slot_t;
+} futex_waiter_t;
 
 typedef struct {
     int used;
@@ -207,6 +210,8 @@ typedef struct {
     int flags;
     int peer;
     int listening;
+    int reuseport;
+    int bind_any;
     int read_shutdown;
     int write_shutdown;
     int loopback;
@@ -214,7 +219,7 @@ typedef struct {
     uint16_t peer_port;
     uint8_t address[UNIX_PATH_MAX];
     uint16_t address_length;
-    uint8_t receive[UNIX_SOCKET_BUFFER];
+    uint8_t *receive;
     uint32_t read_position;
     uint32_t write_position;
     uint32_t receive_count;
@@ -225,6 +230,7 @@ typedef struct {
     uint8_t rights_count;
     uint32_t in_seq;
     uint32_t out_seq;
+    spinlock_t buf_lock;
 } unix_socket_slot_t;
 
 typedef struct {
@@ -286,9 +292,15 @@ static event_slot_t event_slots[LINUX_EVENT_SLOTS];
 static spinlock_t event_slot_lock;
 static epoll_slot_t epoll_slots[LINUX_EPOLL_SLOTS];
 static spinlock_t epoll_slot_lock;
-static futex_slot_t futex_slots[LINUX_FUTEX_SLOTS];
+static futex_waiter_t futex_waiters[MAX_TASKS];
+static volatile int g_futex_active_waiters;
 static spinlock_t futex_lock;
 static unix_socket_slot_t unix_socket_slots[UNIX_SOCKET_SLOTS];
+static spinlock_t unix_slot_lock;
+static volatile uint32_t g_reuseport_rr;
+static volatile uint64_t g_epoll_io_epoch;
+#define LINUX_EPOLL_WAITERS 32U
+static volatile uint32_t g_epoll_waiters[LINUX_EPOLL_WAITERS];
 static memfd_slot_t memfd_slots[LINUX_MEMFD_SLOTS];
 /* memfd_create 失败诊断预算（默认开 8 条：Chromium 建 shm 失败时会静默
  * 退回 /dev/shm，而 /dev/shm 在本镜像里不可写，于是报 ENOSPC 掩盖真因）。 */
@@ -941,6 +953,33 @@ static event_slot_t *event_for_fd(task_t *task, int fd) {
     return __atomic_load_n(&slot->used, __ATOMIC_ACQUIRE) ? slot : NULL;
 }
 
+void linux_compat_epoll_notify(void) {
+    __atomic_fetch_add(&g_epoll_io_epoch, 1, __ATOMIC_ACQ_REL);
+    for (uint32_t i = 0; i < LINUX_EPOLL_WAITERS; i++) {
+        uint32_t tid = __atomic_load_n(&g_epoll_waiters[i], __ATOMIC_ACQUIRE);
+        if (tid) task_wake_by_id(tid);
+    }
+}
+
+static inline size_t epoll_watch_pages(void) {
+    return (sizeof(epoll_watch_t) * LINUX_EPOLL_WATCHES + PAGE_SIZE - 1U) /
+           PAGE_SIZE;
+}
+
+static void epoll_slot_free(uint32_t id) {
+    if (id >= LINUX_EPOLL_SLOTS) return;
+    epoll_watch_t *watches = NULL;
+    spinlock_acquire(&epoll_slot_lock);
+    epoll_slot_t *slot = &epoll_slots[id];
+    if (slot->used && slot->refs && --slot->refs == 0) {
+        watches = slot->watches;
+        memset(slot, 0, sizeof(*slot));
+    }
+    spinlock_release(&epoll_slot_lock);
+    if (watches)
+        pmm_free_blocks((uint64_t)(uintptr_t)watches, epoll_watch_pages());
+}
+
 static epoll_slot_t *epoll_for_fd(task_t *task, int fd) {
     fd_entry_t *entry = compat_fd(task, fd);
     if (!entry || entry->type != FD_EPOLL ||
@@ -952,29 +991,15 @@ static epoll_slot_t *epoll_for_fd(task_t *task, int fd) {
 
 static int epoll_watch_snapshot(epoll_slot_t *slot, int index,
                                 epoll_watch_t *snapshot) {
-    if (!slot || !snapshot || index < 0 || index >= LINUX_EPOLL_WATCHES)
-        return 0;
+    if (!slot || !snapshot || index < 0) return 0;
     spinlock_acquire(&slot->watch_lock);
+    if (!slot->watches || index >= slot->watch_count) {
+        spinlock_release(&slot->watch_lock);
+        return 0;
+    }
     *snapshot = slot->watches[index];
     spinlock_release(&slot->watch_lock);
     return snapshot->used;
-}
-
-static void epoll_watch_observe(epoll_slot_t *slot, int fd, uint32_t mask,
-                                uint32_t in_seq, uint32_t out_seq,
-                                int oneshot_done) {
-    if (!slot) return;
-    spinlock_acquire(&slot->watch_lock);
-    for (int i = 0; i < LINUX_EPOLL_WATCHES; i++) {
-        epoll_watch_t *watch = &slot->watches[i];
-        if (!watch->used || watch->fd != fd) continue;
-        watch->last_mask = mask;
-        watch->last_in_seq = in_seq;
-        watch->last_out_seq = out_seq;
-        if (oneshot_done) watch->oneshot_done = 1;
-        break;
-    }
-    spinlock_release(&slot->watch_lock);
 }
 
 static uint32_t epoll_edge_filter(uint32_t result, const epoll_watch_t *watch,
@@ -1229,11 +1254,7 @@ static void compat_entry_release(const fd_entry_t *entry) {
         spinlock_release(&event_slot_lock);
     } else if (entry->type == FD_EPOLL &&
                entry->compat_id < LINUX_EPOLL_SLOTS) {
-        spinlock_acquire(&epoll_slot_lock);
-        epoll_slot_t *slot = &epoll_slots[entry->compat_id];
-        if (slot->used && slot->refs && --slot->refs == 0)
-            memset(slot, 0, sizeof(*slot));
-        spinlock_release(&epoll_slot_lock);
+        epoll_slot_free(entry->compat_id);
     } else if (entry->type == FD_UNIX &&
                entry->compat_id < UNIX_SOCKET_SLOTS) {
         unix_socket_slot_t *slot = &unix_socket_slots[entry->compat_id];
@@ -1261,8 +1282,10 @@ static void compat_entry_release(const fd_entry_t *entry) {
     } else if (entry->type == FD_PIPE && entry->pipe) {
         pipe_t *p = entry->pipe;
         if ((entry->flags & O_ACCMODE) != O_RDONLY) {
-            if (__atomic_sub_fetch(&p->write_refs, 1, __ATOMIC_ACQ_REL) <= 0)
+            if (__atomic_sub_fetch(&p->write_refs, 1, __ATOMIC_ACQ_REL) <= 0) {
                 __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+                linux_compat_epoll_notify();
+            }
         }
         if (__atomic_sub_fetch(&p->ref_count, 1, __ATOMIC_ACQ_REL) <= 0)
             kfree(p);
@@ -1419,9 +1442,11 @@ static int unix_slot_index(unix_socket_slot_t *slot) {
     return slot ? (int)(slot - unix_socket_slots) : -1;
 }
 
-static int loopback_debug_budget = 48;
-static uint32_t bili_listener_diag_budget = 40;
+static int loopback_debug_budget = 0;
+static uint32_t bili_listener_diag_budget = 0;
 static spinlock_t loopback_debug_lock;
+static uint64_t unix_buffer_lock_irqsave(void);
+static void unix_buffer_unlock_irqrestore(uint64_t flags);
 static void loopback_debug_text(char *line, uint32_t *length,
                                 const char *text) {
     while (*text) line[(*length)++] = *text++;
@@ -1440,6 +1465,8 @@ static void loopback_debug_udec(char *line, uint32_t *length,
 
 static void loopback_debug(const char *event, int fd, int detail,
                            uint16_t local_port, uint16_t peer_port) {
+    if (__builtin_expect(__atomic_load_n(&loopback_debug_budget, __ATOMIC_RELAXED) <= 0, 1))
+        return;
     if (local_port != 443 && peer_port != 443 &&
         local_port != 3031 && peer_port != 3031) return;
     spinlock_acquire(&loopback_debug_lock);
@@ -1475,6 +1502,8 @@ static void bili_listener_debug(const char *event, int epfd, int fd,
                                 int detail, uint32_t pending,
                                 uint32_t mask, uint16_t local_port,
                                 uint16_t peer_port) {
+    if (__builtin_expect(__atomic_load_n(&bili_listener_diag_budget, __ATOMIC_RELAXED) == 0, 1))
+        return;
     if (local_port != 443 && peer_port != 443) return;
     spinlock_acquire(&loopback_debug_lock);
     if (!bili_listener_diag_budget) {
@@ -1511,7 +1540,24 @@ static void bili_listener_debug(const char *event, int epfd, int fd,
     spinlock_release(&loopback_debug_lock);
 }
 
+static uint8_t *unix_ensure_ring(unix_socket_slot_t *slot) {
+    if (!slot) return NULL;
+    uint8_t *existing = __atomic_load_n(&slot->receive, __ATOMIC_ACQUIRE);
+    if (existing) return existing;
+    uint64_t phys = pmm_alloc_blocks(UNIX_SOCKET_BUFFER_PAGES);
+    if (!phys) return NULL;
+    uint8_t *candidate = (uint8_t *)(uintptr_t)phys;
+    uint8_t *expected = NULL;
+    if (!__atomic_compare_exchange_n(&slot->receive, &expected, candidate, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pmm_free_blocks(phys, UNIX_SOCKET_BUFFER_PAGES);
+        return expected;
+    }
+    return candidate;
+}
+
 static unix_socket_slot_t *unix_slot_alloc(int type, int flags) {
+    spinlock_acquire(&unix_slot_lock);
     for (int i = 0; i < UNIX_SOCKET_SLOTS; i++) {
         if (unix_socket_slots[i].used) continue;
         memset(&unix_socket_slots[i], 0, sizeof(unix_socket_slots[i]));
@@ -1521,14 +1567,28 @@ static unix_socket_slot_t *unix_slot_alloc(int type, int flags) {
         unix_socket_slots[i].flags = flags;
         unix_socket_slots[i].owner_pid = task_get_process_id();
         unix_socket_slots[i].peer = -1;
+        spinlock_release(&unix_slot_lock);
         return &unix_socket_slots[i];
     }
+    spinlock_release(&unix_slot_lock);
     console_puts("[COMPAT-FULL] unix_socket_slots\n");
     return NULL;
 }
 
 static void unix_slot_reset(unix_socket_slot_t *slot) {
-    if (!slot || !slot->used) return;
+    if (!slot) return;
+    uint16_t pending_list[LINUX_NET_ACCEPT_QUEUE_CAPACITY];
+    int pending_cnt = 0;
+    unix_rights_message_t rights_list[UNIX_RIGHTS_QUEUE];
+    int rights_cnt = 0;
+    uint8_t *ring = NULL;
+    int notify = 0;
+
+    spinlock_acquire(&unix_slot_lock);
+    if (!slot->used) {
+        spinlock_release(&unix_slot_lock);
+        return;
+    }
     int index = unix_slot_index(slot);
     if (g_unix_dbg > 0) {
         g_unix_dbg--;
@@ -1541,29 +1601,45 @@ static void unix_slot_reset(unix_socket_slot_t *slot) {
         compat_put_dec(slot->refs);
         console_puts("\n");
     }
+    uint64_t birq = unix_buffer_lock_irqsave();
     if (slot->peer >= 0 && slot->peer < UNIX_SOCKET_SLOTS) {
         unix_socket_slot_t *peer = &unix_socket_slots[slot->peer];
         if (peer->used && peer->peer == index) {
             peer->peer = -1;
             __atomic_fetch_add(&peer->in_seq, 1, __ATOMIC_RELEASE);
             __atomic_fetch_add(&peer->out_seq, 1, __ATOMIC_RELEASE);
+            notify = 1;
         }
     }
-    uint8_t pending;
-    while (linux_net_accept_queue_pop(&slot->pending, &pending) == 0)
-        unix_slot_reset(&unix_socket_slots[pending]);
-    while (slot->rights_count) {
-        unix_rights_message_t *message =
-            &slot->rights[slot->rights_read];
+    uint16_t pend;
+    while (pending_cnt < (int)LINUX_NET_ACCEPT_QUEUE_CAPACITY &&
+           linux_net_accept_queue_pop(&slot->pending, &pend) == 0) {
+        pending_list[pending_cnt++] = pend;
+    }
+    while (slot->rights_count && rights_cnt < UNIX_RIGHTS_QUEUE) {
+        rights_list[rights_cnt++] = slot->rights[slot->rights_read];
+        memset(&slot->rights[slot->rights_read], 0,
+               sizeof(slot->rights[slot->rights_read]));
+        slot->rights_read =
+            (uint8_t)((slot->rights_read + 1U) % UNIX_RIGHTS_QUEUE);
+        slot->rights_count--;
+    }
+    ring = slot->receive;
+    memset(slot, 0, sizeof(*slot));
+    unix_buffer_unlock_irqrestore(birq);
+    spinlock_release(&unix_slot_lock);
+
+    if (ring)
+        pmm_free_blocks((uint64_t)(uintptr_t)ring, UNIX_SOCKET_BUFFER_PAGES);
+    for (int p = 0; p < pending_cnt; p++)
+        unix_slot_reset(&unix_socket_slots[pending_list[p]]);
+    for (int r = 0; r < rights_cnt; r++) {
+        unix_rights_message_t *message = &rights_list[r];
         for (uint8_t i = 0; i < message->count; i++)
             compat_entry_release(&message->entries[i]);
         kfree(message->entries);
-        memset(message, 0, sizeof(*message));
-        slot->rights_read =
-            (uint8_t)((slot->rights_read + 1) % UNIX_RIGHTS_QUEUE);
-        slot->rights_count--;
     }
-    memset(slot, 0, sizeof(*slot));
+    if (notify) linux_compat_epoll_notify();
 }
 
 static int unix_address_copy(uint8_t output[UNIX_PATH_MAX],
@@ -1698,9 +1774,9 @@ static uint32_t fd_ready_mask_depth(task_t *task, int fd, uint32_t depth) {
         if (depth >= 5) return 0;
         epoll_slot_t *slot = epoll_for_fd(task, fd);
         if (!slot) return LINUX_POLLERR;
-        for (int i = 0; i < LINUX_EPOLL_WATCHES; i++) {
+        for (int i = 0; ; i++) {
             epoll_watch_t watch;
-            if (!epoll_watch_snapshot(slot, i, &watch)) continue;
+            if (!epoll_watch_snapshot(slot, i, &watch)) break;
             if (watch.oneshot_done) continue;
             uint32_t in_seq = 0, out_seq = 0;
             fd_io_seq(task, watch.fd, &in_seq, &out_seq);
@@ -1747,11 +1823,8 @@ static uint32_t fd_ready_mask_depth(task_t *task, int fd, uint32_t depth) {
         if (!slot) return LINUX_POLLERR;
         if (slot->listening) {
             uint32_t pending = linux_net_accept_queue_count(&slot->pending);
-            if (slot->loopback && slot->local_port == 443)
-                bili_listener_debug("ready-mask", -1, fd,
-                                    (int)pending, pending,
-                                    pending ? LINUX_POLLIN : 0,
-                                    slot->local_port, slot->peer_port);
+            if (slot->bind_any && net_tcp_listen_ready(slot->local_port))
+                return LINUX_POLLIN;
             return pending ? LINUX_POLLIN : 0;
         }
         uint32_t ready = slot->receive_count ? LINUX_POLLIN : 0;
@@ -2000,6 +2073,7 @@ long linux_compat_write(int fd, const void *buffer, size_t count) {
         if (__atomic_compare_exchange_n(&slot->value, &current, next, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             __atomic_fetch_add(&slot->in_seq, 1, __ATOMIC_RELEASE);
+            linux_compat_epoll_notify();
             break;
         }
     }
@@ -2415,8 +2489,10 @@ void linux_compat_release_entry(fd_entry_t *entry) {
     if (entry->type == FD_PIPE && entry->pipe) {
         pipe_t *p = entry->pipe;
         if ((entry->flags & O_ACCMODE) != O_RDONLY) {
-            if (__atomic_sub_fetch(&p->write_refs, 1, __ATOMIC_ACQ_REL) <= 0)
+            if (__atomic_sub_fetch(&p->write_refs, 1, __ATOMIC_ACQ_REL) <= 0) {
                 __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+                linux_compat_epoll_notify();
+            }
         }
         if (__atomic_sub_fetch(&p->ref_count, 1, __ATOMIC_ACQ_REL) <= 0)
             kfree(p);
@@ -2525,11 +2601,7 @@ void linux_compat_release_task(struct task *opaque_task) {
             spinlock_release(&event_slot_lock);
         } else if (entry->type == FD_EPOLL &&
                    entry->compat_id < LINUX_EPOLL_SLOTS) {
-            spinlock_acquire(&epoll_slot_lock);
-            epoll_slot_t *slot = &epoll_slots[entry->compat_id];
-            if (slot->used && slot->refs && --slot->refs == 0)
-                memset(slot, 0, sizeof(*slot));
-            spinlock_release(&epoll_slot_lock);
+            epoll_slot_free(entry->compat_id);
         } else if (entry->type == FD_UNIX &&
                    entry->compat_id < UNIX_SOCKET_SLOTS) {
             unix_socket_slot_t *slot = &unix_socket_slots[entry->compat_id];
@@ -2619,27 +2691,33 @@ int linux_compat_eventfd2(uint32_t initial_value, int flags) {
 
 int linux_compat_epoll_create1(int flags) {
     if (flags & ~O_CLOEXEC) return compat_set_errno(EINVAL);
+    size_t pages = epoll_watch_pages();
+    uint64_t phys = pmm_alloc_blocks(pages);
+    if (!phys) return compat_set_errno(ENOMEM);
+    epoll_watch_t *watches = (epoll_watch_t *)(uintptr_t)phys;
+    memset(watches, 0, pages * PAGE_SIZE);
+
     uint32_t slot_id = LINUX_EPOLL_SLOTS;
     spinlock_acquire(&epoll_slot_lock);
     for (uint32_t i = 0; i < LINUX_EPOLL_SLOTS; i++) {
         if (epoll_slots[i].used) continue;
         memset(&epoll_slots[i], 0, sizeof(epoll_slots[i]));
         epoll_slots[i].refs = 1;
+        epoll_slots[i].watch_count = 0;
+        epoll_slots[i].watches = watches;
         __atomic_store_n(&epoll_slots[i].used, 1, __ATOMIC_RELEASE);
         slot_id = i;
         break;
     }
     spinlock_release(&epoll_slot_lock);
     if (slot_id >= LINUX_EPOLL_SLOTS) {
+        pmm_free_blocks(phys, pages);
         console_puts("[COMPAT-FULL] epoll_slots\n");
         return compat_set_errno(ENFILE);
     }
     int fd = compat_fd_alloc(compat_task(), FD_EPOLL, slot_id, flags | O_RDWR);
-    if (fd < 0) {
-        spinlock_acquire(&epoll_slot_lock);
-        memset(&epoll_slots[slot_id], 0, sizeof(epoll_slots[slot_id]));
-        spinlock_release(&epoll_slot_lock);
-    }
+    if (fd < 0)
+        epoll_slot_free(slot_id);
     return fd;
 }
 
@@ -2654,61 +2732,65 @@ int linux_compat_epoll_ctl(int epfd, int operation, int fd,
         return compat_set_errno(EFAULT);
 
     spinlock_acquire(&epoll->watch_lock);
+    if (!epoll->watches) {
+        spinlock_release(&epoll->watch_lock);
+        return compat_set_errno(EBADF);
+    }
     int found = -1;
-    int empty = -1;
-    for (int i = 0; i < LINUX_EPOLL_WATCHES; i++) {
-        if (epoll->watches[i].used && epoll->watches[i].fd == fd)
+    for (int i = 0; i < epoll->watch_count; i++) {
+        if (epoll->watches[i].used && epoll->watches[i].fd == fd) {
             found = i;
-        if (!epoll->watches[i].used && empty < 0) empty = i;
+            break;
+        }
     }
 
     int rc = 0;
     if (operation == LINUX_EPOLL_CTL_ADD) {
         if (found >= 0) {
-            rc = compat_set_errno(EEXIST);
-        } else if (empty < 0) {
+            /* Update in-place in case fd was closed and reused without EPOLL_CTL_DEL */
+            epoll_watch_t *w = &epoll->watches[found];
+            w->used = 1;
+            w->fd = fd;
+            w->event = *event;
+            w->last_mask = 0;
+            w->last_in_seq = 0;
+            w->last_out_seq = 0;
+            w->oneshot_done = 0;
+        } else if (epoll->watch_count >= (int)LINUX_EPOLL_WATCHES) {
             rc = compat_set_errno(ENOSPC);
         } else {
-            epoll->watches[empty].used = 1;
-            epoll->watches[empty].fd = fd;
-            epoll->watches[empty].event = *event;
-            epoll->watches[empty].last_mask = 0;
-            epoll->watches[empty].last_in_seq = 0;
-            epoll->watches[empty].last_out_seq = 0;
-            epoll->watches[empty].oneshot_done = 0;
+            epoll_watch_t *w = &epoll->watches[epoll->watch_count++];
+            w->used = 1;
+            w->fd = fd;
+            w->event = *event;
+            w->last_mask = 0;
+            w->last_in_seq = 0;
+            w->last_out_seq = 0;
+            w->oneshot_done = 0;
         }
     } else if (operation == LINUX_EPOLL_CTL_MOD) {
         if (found < 0) {
             rc = compat_set_errno(ENOENT);
         } else {
-            epoll->watches[found].event = *event;
-            /* Re-arming via MOD resets the edge tracker and wakes a dormant
-             * EPOLLONESHOT watch, matching Linux semantics. */
-            epoll->watches[found].last_mask = 0;
-            epoll->watches[found].last_in_seq = 0;
-            epoll->watches[found].last_out_seq = 0;
-            epoll->watches[found].oneshot_done = 0;
+            epoll_watch_t *w = &epoll->watches[found];
+            w->event = *event;
+            w->last_mask = 0;
+            w->last_in_seq = 0;
+            w->last_out_seq = 0;
+            w->oneshot_done = 0;
         }
     } else if (operation == LINUX_EPOLL_CTL_DEL) {
         if (found < 0) {
             rc = compat_set_errno(ENOENT);
         } else {
-            memset(&epoll->watches[found], 0, sizeof(epoll->watches[found]));
+            epoll->watch_count--;
+            if (found < epoll->watch_count)
+                epoll->watches[found] = epoll->watches[epoll->watch_count];
+            memset(&epoll->watches[epoll->watch_count], 0,
+                   sizeof(epoll->watches[epoll->watch_count]));
         }
     } else {
         rc = compat_set_errno(EINVAL);
-    }
-    {
-        fd_entry_t *watched = compat_fd(task, fd);
-        if (watched && watched->type == FD_UNIX) {
-            unix_socket_slot_t *socket = unix_for_fd(task, fd);
-            if (socket && socket->local_port == 443)
-                bili_listener_debug("epoll-ctl", epfd, fd, operation,
-                                    socket->listening ?
-                                        linux_net_accept_queue_count(&socket->pending) : 0,
-                                    event ? event->events : 0,
-                                    socket->local_port, socket->peer_port);
-        }
     }
     spinlock_release(&epoll->watch_lock);
     return rc;
@@ -2725,60 +2807,141 @@ int linux_compat_epoll_wait(int epfd, linux_epoll_event_t *events,
     if (!epoll) return compat_set_errno(EBADF);
     uint64_t deadline = timeout_deadline(timeout_ms);
     uint32_t spins = 0;
+    uint32_t my_tid = task ? task->id : 0;
 
     for (;;) {
         int count = 0;
         int has_net = 0;
-        for (int i = 0; i < LINUX_EPOLL_WATCHES && count < max_events; i++) {
-            epoll_watch_t watch;
-            if (!epoll_watch_snapshot(epoll, i, &watch)) continue;
-            if (watch.oneshot_done) continue;
-            uint32_t in_seq = 0, out_seq = 0;
-            fd_io_seq(task, watch.fd, &in_seq, &out_seq);
-            uint32_t mask = fd_ready_mask(task, watch.fd);
-            uint32_t result = mask &
-                (watch.event.events | LINUX_POLLERR | LINUX_POLLHUP);
-            fd_entry_t *diag_entry = compat_fd(task, watch.fd);
-            if (diag_entry && diag_entry->type == FD_UNIX) {
-                unix_socket_slot_t *diag_socket = unix_for_fd(task, watch.fd);
-                if (diag_socket && diag_socket->local_port == 443)
-                    bili_listener_debug("epoll-scan", epfd, watch.fd,
-                                        (int)diag_entry->type,
-                                        linux_net_accept_queue_count(&diag_socket->pending),
-                                        result, diag_socket->local_port,
-                                        diag_socket->peer_port);
+        uint64_t epoch_before = __atomic_load_n(&g_epoll_io_epoch, __ATOMIC_ACQUIRE);
+        int offset = 0;
+
+        for (;;) {
+            epoll_watch_t batch[64];
+            int batch_n = 0;
+            spinlock_acquire(&epoll->watch_lock);
+            int total = epoll->watches ? epoll->watch_count : 0;
+            if (offset < total) {
+                batch_n = total - offset;
+                if (batch_n > 64) batch_n = 64;
+                memcpy(batch, &epoll->watches[offset],
+                       (size_t)batch_n * sizeof(epoll_watch_t));
             }
-            /* A listening socket's readiness is queue state.  Its accept
-             * queue can be filled by another task after the edge snapshot,
-             * so applying the generic edge suppression here can lose the
-             * only wakeup and strand an Electron accept loop forever.  Keep
-             * the readable event visible until accept drains the queue. */
-            int listener_ready = 0;
-            fd_entry_t *watched_entry = compat_fd(task, watch.fd);
-            if (watched_entry && watched_entry->type == FD_SOCKET)
-                has_net = 1;
-            if (watched_entry && watched_entry->type == FD_UNIX) {
-                unix_socket_slot_t *watched_socket = unix_for_fd(task, watch.fd);
-                listener_ready = watched_socket && watched_socket->listening &&
-                    linux_net_accept_queue_count(&watched_socket->pending) > 0;
+            spinlock_release(&epoll->watch_lock);
+            if (batch_n == 0) break;
+
+            uint32_t obs_mask[64];
+            uint32_t obs_in[64];
+            uint32_t obs_out[64];
+            uint8_t obs_oneshot[64];
+            uint8_t obs_dirty[64];
+
+            for (int i = 0; i < batch_n; i++) {
+                obs_dirty[i] = 0;
+                if (!batch[i].used || batch[i].oneshot_done) continue;
+                if (count >= max_events) break;
+
+                uint32_t in_seq = 0, out_seq = 0;
+                fd_io_seq(task, batch[i].fd, &in_seq, &out_seq);
+                uint32_t mask = fd_ready_mask(task, batch[i].fd);
+                uint32_t result = mask &
+                    (batch[i].event.events | LINUX_POLLERR | LINUX_POLLHUP);
+
+                int listener_ready = 0;
+                fd_entry_t *watched_entry = compat_fd(task, batch[i].fd);
+                if (watched_entry && watched_entry->type == FD_SOCKET)
+                    has_net = 1;
+                if (watched_entry && watched_entry->type == FD_UNIX) {
+                    unix_socket_slot_t *watched_socket = unix_for_fd(task, batch[i].fd);
+                    if (watched_socket && watched_socket->listening) {
+                        if (watched_socket->bind_any) has_net = 1;
+                        listener_ready =
+                            linux_net_accept_queue_count(&watched_socket->pending) > 0 ||
+                            (watched_socket->bind_any &&
+                             net_tcp_listen_ready(watched_socket->local_port));
+                    }
+                }
+                if (!listener_ready)
+                    result = epoll_edge_filter(result, &batch[i], in_seq, out_seq);
+                int oneshot_done =
+                    (result && (batch[i].event.events & LINUX_EPOLLONESHOT)) ? 1 : 0;
+                if (mask != batch[i].last_mask || in_seq != batch[i].last_in_seq ||
+                    out_seq != batch[i].last_out_seq || oneshot_done) {
+                    obs_mask[i] = mask;
+                    obs_in[i] = in_seq;
+                    obs_out[i] = out_seq;
+                    obs_oneshot[i] = (uint8_t)oneshot_done;
+                    obs_dirty[i] = 1;
+                }
+                if (result) {
+                    events[count] = batch[i].event;
+                    events[count].events = result;
+                    count++;
+                }
             }
-            if (!listener_ready)
-                result = epoll_edge_filter(result, &watch, in_seq, out_seq);
-            int oneshot_done = (result && (watch.event.events & LINUX_EPOLLONESHOT)) ? 1 : 0;
-            /* Track the observed ready mask and I/O sequences for the next edge scan. */
-            epoll_watch_observe(epoll, watch.fd, mask, in_seq, out_seq, oneshot_done);
-            if (!result) continue;
-            events[count] = watch.event;
-            events[count].events = result;
-            count++;
+
+            spinlock_acquire(&epoll->watch_lock);
+            if (epoll->watches) {
+                for (int i = 0; i < batch_n; i++) {
+                    if (!obs_dirty[i]) continue;
+                    int idx = offset + i;
+                    if (idx < epoll->watch_count &&
+                        epoll->watches[idx].used &&
+                        epoll->watches[idx].fd == batch[i].fd) {
+                        epoll_watch_t *w = &epoll->watches[idx];
+                        w->last_mask = obs_mask[i];
+                        w->last_in_seq = obs_in[i];
+                        w->last_out_seq = obs_out[i];
+                        if (obs_oneshot[i]) w->oneshot_done = 1;
+                    } else {
+                        for (int k = 0; k < epoll->watch_count; k++) {
+                            if (epoll->watches[k].used &&
+                                epoll->watches[k].fd == batch[i].fd) {
+                                epoll->watches[k].last_mask = obs_mask[i];
+                                epoll->watches[k].last_in_seq = obs_in[i];
+                                epoll->watches[k].last_out_seq = obs_out[i];
+                                if (obs_oneshot[i]) epoll->watches[k].oneshot_done = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            spinlock_release(&epoll->watch_lock);
+
+            offset += batch_n;
+            if (count >= max_events || offset >= total) break;
         }
+
         if (count || timeout_expired(timeout_ms, deadline)) return count;
         if (has_net) {
             extern void net_pump(void);
             net_pump();
+            if (__atomic_load_n(&g_epoll_io_epoch, __ATOMIC_ACQUIRE) != epoch_before)
+                continue;
         }
-        if (spins++ < 2) task_yield();
-        else task_sleep_ticks(1);
+        if (spins++ < 2U) {
+            if (__atomic_load_n(&g_epoll_io_epoch, __ATOMIC_ACQUIRE) != epoch_before)
+                continue;
+            extern void task_yield_if_runnable(void);
+            task_yield_if_runnable();
+            continue;
+        }
+
+        int wslot = -1;
+        if (my_tid) {
+            for (uint32_t i = 0; i < LINUX_EPOLL_WAITERS; i++) {
+                uint32_t exp = 0;
+                if (__atomic_compare_exchange_n(&g_epoll_waiters[i], &exp, my_tid, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    wslot = (int)i;
+                    break;
+                }
+            }
+        }
+        if (__atomic_load_n(&g_epoll_io_epoch, __ATOMIC_ACQUIRE) == epoch_before)
+            task_sleep_ticks(1);
+        if (wslot >= 0)
+            __atomic_store_n(&g_epoll_waiters[wslot], 0, __ATOMIC_RELEASE);
     }
 }
 
@@ -3173,14 +3336,19 @@ int linux_compat_unix_bind(int fd, const void *address, size_t length) {
     uint16_t path_length = 0;
     if (unix_address_copy(path, &path_length, address, length) < 0)
         return -1;
+    spinlock_acquire(&unix_slot_lock);
     for (int i = 0; i < UNIX_SOCKET_SLOTS; i++) {
         unix_socket_slot_t *other = &unix_socket_slots[i];
         if (!other->used || !other->address_length) continue;
-        if (unix_address_equal(other, path, path_length))
+        if (unix_address_equal(other, path, path_length)) {
+            if (slot->reuseport && other->reuseport) continue;
+            spinlock_release(&unix_slot_lock);
             return compat_set_errno(EADDRINUSE);
+        }
     }
     memcpy(slot->address, path, path_length);
     slot->address_length = path_length;
+    spinlock_release(&unix_slot_lock);
     return 0;
 }
 
@@ -3191,13 +3359,11 @@ int linux_compat_unix_listen(int fd, int backlog) {
     if (slot->peer >= 0) return compat_set_errno(EINVAL);
     if (backlog < 0) return compat_set_errno(EINVAL);
     if (backlog == 0) backlog = 1;
-    if (backlog > UNIX_SOCKET_BACKLOG) backlog = UNIX_SOCKET_BACKLOG;
-    linux_net_accept_queue_set_limit(&slot->pending, (uint8_t)backlog);
+    if (backlog > (int)UNIX_SOCKET_BACKLOG) backlog = (int)UNIX_SOCKET_BACKLOG;
+    linux_net_accept_queue_set_limit(&slot->pending, (uint16_t)backlog);
     slot->listening = 1;
-    if (slot->local_port == 443)
-        bili_listener_debug("listen", -1, fd, backlog,
-                            linux_net_accept_queue_count(&slot->pending),
-                            0, slot->local_port, slot->peer_port);
+    if (slot->bind_any && net_primary_ip() != 0)
+        (void)net_tcp_listen(slot->local_port);
     return 0;
 }
 
@@ -3210,23 +3376,43 @@ int linux_compat_unix_connect(int fd, const void *address, size_t length) {
     uint16_t path_length = 0;
     if (unix_address_copy(path, &path_length, address, length) < 0)
         return -1;
-    unix_socket_slot_t *listener = NULL;
+
+    int listener_idx = -1;
+    spinlock_acquire(&unix_slot_lock);
+    int matches[16];
+    int match_count = 0;
     for (int i = 0; i < UNIX_SOCKET_SLOTS; i++) {
         unix_socket_slot_t *candidate = &unix_socket_slots[i];
         if (!candidate->used || !candidate->listening) continue;
         if (unix_address_equal(candidate, path, path_length)) {
-            listener = candidate;
-            break;
+            if (match_count < 16) matches[match_count++] = i;
+            if (!candidate->reuseport) break;
         }
     }
-    if (!listener) return compat_set_errno(ECONNREFUSED);
-    uint32_t pending_before = linux_net_accept_queue_count(&listener->pending);
+    if (match_count > 0) {
+        uint32_t pick = (match_count == 1)
+            ? 0U
+            : (__atomic_fetch_add(&g_reuseport_rr, 1U, __ATOMIC_RELAXED) %
+               (uint32_t)match_count);
+        listener_idx = matches[pick];
+    }
+    spinlock_release(&unix_slot_lock);
+    if (listener_idx < 0) return compat_set_errno(ECONNREFUSED);
 
     unix_socket_slot_t *server =
-        unix_slot_alloc(LINUX_SOCK_STREAM, listener->flags);
+        unix_slot_alloc(LINUX_SOCK_STREAM, unix_socket_slots[listener_idx].flags);
     if (!server) return compat_set_errno(ENFILE);
     int client_index = unix_slot_index(client);
     int server_index = unix_slot_index(server);
+
+    spinlock_acquire(&unix_slot_lock);
+    unix_socket_slot_t *listener = &unix_socket_slots[listener_idx];
+    if (!listener->used || !listener->listening ||
+        !unix_address_equal(listener, path, path_length)) {
+        spinlock_release(&unix_slot_lock);
+        unix_slot_reset(server);
+        return compat_set_errno(ECONNREFUSED);
+    }
     server->owner_pid = listener->owner_pid;
     memcpy(server->address, listener->address, listener->address_length);
     server->address_length = listener->address_length;
@@ -3237,19 +3423,15 @@ int linux_compat_unix_connect(int fd, const void *address, size_t length) {
     client->peer_port = listener->local_port;
     server->peer = client_index;
     if (linux_net_accept_queue_push(&listener->pending,
-                                    (uint8_t)server_index) < 0) {
+                                    (uint16_t)server_index) < 0) {
+        spinlock_release(&unix_slot_lock);
+        client->peer = -1;
         unix_slot_reset(server);
         return compat_set_errno(EAGAIN);
     }
     __atomic_fetch_add(&listener->in_seq, 1, __ATOMIC_RELEASE);
-    uint32_t pending = linux_net_accept_queue_count(&listener->pending);
-    if (listener->local_port == 443)
-        bili_listener_debug("queued", -1, fd, unix_slot_index(listener),
-                            pending, pending_before,
-                            listener->local_port, client->peer_port);
-    if (client->loopback)
-        loopback_debug("queued", fd, (int)pending,
-                       client->local_port, client->peer_port);
+    spinlock_release(&unix_slot_lock);
+    linux_compat_epoll_notify();
     return 0;
 }
 
@@ -3258,7 +3440,7 @@ int linux_compat_unix_accept(int fd, void *address, uint32_t *length) {
     if (!listener) return compat_set_errno(EBADF);
     if (!listener->listening) return compat_set_errno(EINVAL);
 
-    uint8_t queued_slot;
+    uint16_t queued_slot;
     while (linux_net_accept_queue_pop(&listener->pending, &queued_slot) < 0) {
         fd_entry_t *entry = compat_fd(compat_task(), fd);
         if ((entry && (entry->flags & O_NONBLOCK)) ||
@@ -3267,7 +3449,7 @@ int linux_compat_unix_accept(int fd, void *address, uint32_t *length) {
         task_yield();
         if (!listener->used) return compat_set_errno(EBADF);
     }
-    int server_index = queued_slot;
+    int server_index = (int)queued_slot;
     __atomic_fetch_add(&listener->in_seq, 1, __ATOMIC_RELEASE);
     uint32_t pending = linux_net_accept_queue_count(&listener->pending);
     if (listener->local_port == 443)
@@ -3384,6 +3566,8 @@ static unix_socket_slot_t *loopback_convert_fd(int fd) {
     slot->refs = 1;
     slot->loopback = 1;
     slot->local_port = entry->local_port;
+    slot->reuseport = (entry->sock_opts & FD_SOCK_REUSEPORT) != 0;
+    slot->bind_any = (entry->sock_opts & FD_SOCK_BIND_ANY) != 0;
     entry->type = FD_UNIX;
     entry->compat_id = (uint32_t)index;
     entry->node = NULL;
@@ -3401,9 +3585,6 @@ int linux_compat_loopback_bind(int fd, uint16_t port) {
     if (linux_compat_unix_bind(fd, address, length) < 0) return -1;
     slot->loopback = 1;
     slot->local_port = port;
-    console_puts("[LOOPBACK] bind port=");
-    compat_put_dec(port);
-    console_puts("\n");
     return 0;
 }
 
@@ -3421,11 +3602,7 @@ int linux_compat_loopback_connect(int fd, uint16_t port) {
     uint32_t length;
     if (loopback_unix_address(port, address, &length) < 0)
         return compat_set_errno(EINVAL);
-    int ret = linux_compat_unix_connect(fd, address, length);
-    console_puts("[LOOPBACK] connect port=");
-    compat_put_dec(port);
-    console_puts(ret == 0 ? " connected\n" : " refused\n");
-    return ret;
+    return linux_compat_unix_connect(fd, address, length);
 }
 
 int linux_compat_loopback_name(int fd, int peer, void *address,
@@ -3469,6 +3646,32 @@ int linux_compat_unix_getpeername(int fd, void *address, uint32_t *length) {
 
 /* Protect stream bytes and indices together. Increments/decrements of the
  * old receive_count raced across CPUs, corrupting the Wayland byte stream. */
+static uint64_t unix_slot_buf_lock_irqsave(unix_socket_slot_t *s) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    spinlock_acquire(&s->buf_lock);
+    return flags;
+}
+static void unix_slot_buf_unlock_irqrestore(unix_socket_slot_t *s, uint64_t flags) {
+    spinlock_release(&s->buf_lock);
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
+}
+static void unix_prefault_user_read(const void *buf, size_t len) {
+    if (!buf || !len) return;
+    const volatile uint8_t *p = (const volatile uint8_t *)buf;
+    for (size_t off = 0; off < len; off += 4096U) (void)p[off];
+    (void)p[len - 1U];
+}
+static void unix_prefault_user_write(void *buf, size_t len) {
+    if (!buf || !len) return;
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+    for (size_t off = 0; off < len; off += 4096U) {
+        uint8_t v = p[off];
+        p[off] = v;
+    }
+    uint8_t v = p[len - 1U];
+    p[len - 1U] = v;
+}
 static spinlock_t unix_buffer_lock;
 static uint64_t unix_buffer_lock_irqsave(void) {
     uint64_t flags;
@@ -3490,30 +3693,45 @@ long linux_compat_unix_send(int fd, const void *buffer, size_t count,
     if (slot->write_shutdown) return -EPIPE;
     if (flags & ~(LINUX_MSG_IGNORABLE_FLAGS | LINUX_MSG_IGNORED | LINUX_MSG_PEEK))
         return -EOPNOTSUPP;
+    unix_prefault_user_read(buffer, count);
     size_t written = 0;
     while (written < count) {
-        uint64_t irq = unix_buffer_lock_irqsave();
-        if (slot->peer < 0 || slot->peer >= UNIX_SOCKET_SLOTS ||
-            !unix_socket_slots[slot->peer].used ||
-            unix_socket_slots[slot->peer].read_shutdown) {
-            unix_buffer_unlock_irqrestore(irq);
+        int peer_idx = __atomic_load_n(&slot->peer, __ATOMIC_ACQUIRE);
+        if (peer_idx < 0 || peer_idx >= UNIX_SOCKET_SLOTS)
+            return written ? (long)written : -EPIPE;
+        if (!__atomic_load_n(&unix_socket_slots[peer_idx].receive, __ATOMIC_ACQUIRE)) {
+            if (!unix_ensure_ring(&unix_socket_slots[peer_idx]))
+                return written ? (long)written : -ENOMEM;
+        }
+        unix_socket_slot_t *peer = &unix_socket_slots[peer_idx];
+        uint64_t irq = unix_slot_buf_lock_irqsave(peer);
+        if (slot->peer != peer_idx || !peer->used || peer->read_shutdown) {
+            unix_slot_buf_unlock_irqrestore(peer, irq);
             return written ? (long)written : -EPIPE;
         }
-        unix_socket_slot_t *peer = &unix_socket_slots[slot->peer];
+        uint8_t *ring = peer->receive;
+        if (!ring) {
+            unix_slot_buf_unlock_irqrestore(peer, irq);
+            continue;
+        }
         size_t space = UNIX_SOCKET_BUFFER - peer->receive_count;
         size_t chunk = count - written;
         if (chunk > space) chunk = space;
-        for (size_t i=0; i<chunk; i++) {
-            peer->receive[peer->write_position] = ((const uint8_t *)buffer)[written+i];
-            peer->write_position = (peer->write_position + 1) % UNIX_SOCKET_BUFFER;
+        if (chunk) {
+            size_t first = UNIX_SOCKET_BUFFER - peer->write_position;
+            if (first > chunk) first = chunk;
+            const uint8_t *src = (const uint8_t *)buffer + written;
+            memcpy(ring + peer->write_position, src, first);
+            if (chunk > first)
+                memcpy(ring, src + first, chunk - first);
+            peer->write_position =
+                (peer->write_position + (uint32_t)chunk) & UNIX_SOCKET_BUFFER_MASK;
+            peer->receive_count += (uint32_t)chunk;
+            __atomic_fetch_add(&peer->in_seq, 1, __ATOMIC_RELEASE);
         }
-        peer->receive_count += (uint32_t)chunk;
-        if (chunk) __atomic_fetch_add(&peer->in_seq, 1, __ATOMIC_RELEASE);
-        if (slot->loopback)
-            loopback_debug("send", fd, (int)chunk,
-                           slot->local_port, slot->peer_port);
         written += chunk;
-        unix_buffer_unlock_irqrestore(irq);
+        unix_slot_buf_unlock_irqrestore(peer, irq);
+        if (chunk) linux_compat_epoll_notify();
         if (written == count) break;
         if ((entry && (entry->flags & O_NONBLOCK)) ||
             (slot->flags & LINUX_SOCK_NONBLOCK) || (flags & LINUX_MSG_DONTWAIT))
@@ -3531,33 +3749,37 @@ long linux_compat_unix_recv(int fd, void *buffer, size_t count, int flags) {
     if (flags & ~(LINUX_MSG_IGNORABLE_FLAGS | LINUX_MSG_IGNORED | LINUX_MSG_PEEK))
         return -EOPNOTSUPP;
     if (!count) return 0;
+    unix_prefault_user_write(buffer, count);
     for (;;) {
-        uint64_t irq = unix_buffer_lock_irqsave();
-        size_t received = count;
+        uint64_t irq = unix_slot_buf_lock_irqsave(slot);
+        size_t received = slot->receive ? count : 0;
         if (received > slot->receive_count) received = slot->receive_count;
-        uint32_t position = slot->read_position;
-        for (size_t i=0; i<received; i++) {
-            ((uint8_t *)buffer)[i] = slot->receive[position];
-            position = (position + 1) % UNIX_SOCKET_BUFFER;
-        }
-        if (!(flags & LINUX_MSG_PEEK)) {
-            slot->read_position = position;
-            slot->receive_count -= (uint32_t)received;
-            if (received) {
+        int was_full = (slot->receive_count >= UNIX_SOCKET_BUFFER);
+        if (received) {
+            uint8_t *ring = slot->receive;
+            size_t first = UNIX_SOCKET_BUFFER - slot->read_position;
+            if (first > received) first = received;
+            uint8_t *dst = (uint8_t *)buffer;
+            memcpy(dst, ring + slot->read_position, first);
+            if (received > first)
+                memcpy(dst + first, ring, received - first);
+            if (!(flags & LINUX_MSG_PEEK)) {
+                slot->read_position =
+                    (slot->read_position + (uint32_t)received) & UNIX_SOCKET_BUFFER_MASK;
+                slot->receive_count -= (uint32_t)received;
                 __atomic_fetch_add(&slot->in_seq, 1, __ATOMIC_RELEASE);
                 if (slot->peer >= 0 && slot->peer < UNIX_SOCKET_SLOTS &&
                     unix_socket_slots[slot->peer].used)
                     __atomic_fetch_add(&unix_socket_slots[slot->peer].out_seq, 1, __ATOMIC_RELEASE);
             }
         }
-        if (slot->loopback && received)
-            loopback_debug("recv", fd, (int)received,
-                           slot->local_port, slot->peer_port);
         int eof = slot->read_shutdown || slot->peer < 0 ||
             slot->peer >= UNIX_SOCKET_SLOTS ||
             !unix_socket_slots[slot->peer].used ||
             unix_socket_slots[slot->peer].write_shutdown;
-        unix_buffer_unlock_irqrestore(irq);
+        unix_slot_buf_unlock_irqrestore(slot, irq);
+        if (was_full && received && !(flags & LINUX_MSG_PEEK))
+            linux_compat_epoll_notify();
         if (received || eof) return (long)received;
         if ((entry && (entry->flags & O_NONBLOCK)) ||
             (slot->flags & LINUX_SOCK_NONBLOCK) || (flags & LINUX_MSG_DONTWAIT))
@@ -3570,18 +3792,38 @@ int linux_compat_unix_getsockopt(int fd, int level, int option,
                                  void *value, uint32_t *length) {
     enum {
         SOL_SOCKET = 1,
+        IPPROTO_TCP = 6,
+        TCP_NODELAY = 1,
+        SO_REUSEADDR = 2,
         SO_TYPE = 3,
         SO_ERROR = 4,
+        SO_SNDBUF = 7,
+        SO_RCVBUF = 8,
+        SO_KEEPALIVE = 9,
+        SO_REUSEPORT = 15,
         SO_PEERCRED = 17
     };
     unix_socket_slot_t *slot = unix_for_fd(compat_task(), fd);
     if (!slot) return compat_set_errno(EBADF);
     if (!value || !length) return compat_set_errno(EFAULT);
+    if (level == IPPROTO_TCP) {
+        if (*length < sizeof(int)) return compat_set_errno(EINVAL);
+        *(int *)value = (option == TCP_NODELAY) ? 1 : 0;
+        *length = sizeof(int);
+        return 0;
+    }
     if (level != SOL_SOCKET) return compat_set_errno(ENOPROTOOPT);
 
-    if (option == SO_TYPE || option == SO_ERROR) {
+    if (option == SO_TYPE || option == SO_ERROR || option == SO_REUSEADDR ||
+        option == SO_REUSEPORT || option == SO_KEEPALIVE ||
+        option == SO_SNDBUF || option == SO_RCVBUF) {
         if (*length < sizeof(int)) return compat_set_errno(EINVAL);
-        *(int *)value = option == SO_TYPE ? slot->type : 0;
+        int out = 0;
+        if (option == SO_TYPE) out = slot->type;
+        else if (option == SO_REUSEADDR) out = 1;
+        else if (option == SO_REUSEPORT) out = slot->reuseport ? 1 : 0;
+        else if (option == SO_SNDBUF || option == SO_RCVBUF) out = (int)UNIX_SOCKET_BUFFER;
+        *(int *)value = out;
         *length = sizeof(int);
         return 0;
     }
@@ -3609,19 +3851,32 @@ int linux_compat_unix_setsockopt(int fd, int level, int option,
                                  const void *value, uint32_t length) {
     enum {
         SOL_SOCKET = 1,
-        SO_RCVBUF = 8,
+        IPPROTO_TCP = 6,
+        SO_REUSEADDR = 2,
         SO_SNDBUF = 7,
-        SO_PASSCRED = 16
+        SO_RCVBUF = 8,
+        SO_KEEPALIVE = 9,
+        SO_LINGER = 13,
+        SO_REUSEPORT = 15,
+        SO_PASSCRED = 16,
+        SO_RCVTIMEO = 20,
+        SO_SNDTIMEO = 21
     };
     unix_socket_slot_t *slot = unix_for_fd(compat_task(), fd);
     if (!slot) return compat_set_errno(EBADF);
-    if (level != SOL_SOCKET) return compat_set_errno(ENOPROTOOPT);
-    if (option != SO_PASSCRED && option != SO_RCVBUF &&
-        option != SO_SNDBUF)
-        return compat_set_errno(ENOPROTOOPT);
     if (!value || length < sizeof(int)) return compat_set_errno(EINVAL);
-    (void)slot;
-    return 0;
+    if (level == IPPROTO_TCP) return 0;
+    if (level != SOL_SOCKET) return compat_set_errno(ENOPROTOOPT);
+    if (option == SO_REUSEPORT) {
+        slot->reuseport = (*(const int *)value) ? 1 : 0;
+        return 0;
+    }
+    if (option == SO_PASSCRED || option == SO_RCVBUF || option == SO_SNDBUF ||
+        option == SO_REUSEADDR || option == SO_KEEPALIVE ||
+        option == SO_LINGER || option == SO_RCVTIMEO || option == SO_SNDTIMEO) {
+        return 0;
+    }
+    return compat_set_errno(ENOPROTOOPT);
 }
 
 int linux_compat_unix_shutdown(int fd, int how) {
@@ -3637,6 +3892,7 @@ int linux_compat_unix_shutdown(int fd, int how) {
         __atomic_fetch_add(&unix_socket_slots[slot->peer].in_seq, 1, __ATOMIC_RELEASE);
         __atomic_fetch_add(&unix_socket_slots[slot->peer].out_seq, 1, __ATOMIC_RELEASE);
     }
+    linux_compat_epoll_notify();
     return 0;
 }
 
@@ -3807,15 +4063,11 @@ int linux_compat_shm_is_path(const char *path) {
  * 预检用 lstat：已存在的目录/链接一律让路；不存在的路径按"普通文件"处理
  * ——调用方 open(O_CREAT) 就是要建文件。 */
 static int tmp_memfile_prefix(const char *path, const char **suffix) {
-    if (!path) return 0;
-    if (strncmp(path, "/tmp/", 5) != 0 || !path[5]) return 0;
-    struct stat st;
-    if (lstat(path, &st) == 0 &&
-        (S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) ||
-         S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode) || S_ISFIFO(st.st_mode)))
-        return 0;
-    if (suffix) *suffix = path;      /* 用全路径，避免与 /dev/shm 同名 */
-    return 1;
+    /* /tmp 已挂载真实 tmpfs（256 MiB），不能再用 memfd 名字表劫持 /tmp 下的普通文件，
+     * 否则 ls/getdents64/KIO/FolderView 完全看不到 /tmp/home/Desktop 下的 .desktop 等文件。 */
+    (void)path;
+    (void)suffix;
+    return 0;
 }
 
 /* 覆盖层统一入口：/dev/shm 与 /tmp 普通文件两类。 */
@@ -4689,6 +4941,33 @@ void linux_compat_shm_unmap(struct vfs_node *node, uint64_t backing_offset,
 }
 
 /**
+ * Detach every shm page-cache entry associated with `node` (freeing zero-ref
+ * cached pages and leaving in-use mapped pages pinned in existing VMAs so a
+ * subsequent reuse of `node` cannot collide or overwrite live mappings).
+ */
+void linux_compat_shm_invalidate(struct vfs_node *node) {
+    if (!node) return;
+    uint64_t flags = shm_lock_irqsave();
+    for (unsigned b = 0; b < SHM_BUCKETS; b++) {
+        shm_page_t **link = &shm_buckets[b];
+        while (*link) {
+            shm_page_t *entry = *link;
+            if (entry->node != node) {
+                link = &entry->next;
+                continue;
+            }
+            *link = entry->next;
+            if (entry->refs == 0) {
+                pmm_free_page(entry->phys);
+                if (g_shm_cached_pages) g_shm_cached_pages--;
+            }
+            shm_entry_free(entry);
+        }
+    }
+    shm_unlock_irqrestore(flags);
+}
+
+/**
  * 回收引用归零的共享文件页缓存。
  * @param want 期望回收的页数（0 表示按上限策略回收）
  * @return 实际回收的页数
@@ -4724,9 +5003,9 @@ static void futex_unlock_irqrestore(uint64_t flags) {
     if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
-/* Caller holds futex_lock: lookup, slot lifetime and waiter publication are
- * one transaction with FUTEX_WAKE and the final value comparison. */
-static futex_slot_t *futex_find(uint32_t *address, int create, int is_private) {
+/* Flat waiter table with lock-free zero-waiter fast exit on FUTEX_WAKE. */
+static void futex_key_of(uint32_t *address, int is_private,
+                         uint32_t **out_addr, uint64_t *out_pml4) {
     task_t *task = compat_task();
     uint32_t *key_addr = address;
     uint64_t key_pml4 = (task && task->mm) ? task->mm->pml4_phys : 0;
@@ -4737,19 +5016,33 @@ static futex_slot_t *futex_find(uint32_t *address, int create, int is_private) {
             key_pml4 = 1; /* shared physical-address namespace */
         }
     }
-    futex_slot_t *empty = NULL;
-    for (int i = 0; i < LINUX_FUTEX_SLOTS; i++) {
-        if (futex_slots[i].address == key_addr && futex_slots[i].pml4 == key_pml4)
-            return &futex_slots[i];
-        if (!futex_slots[i].address && !empty) empty = &futex_slots[i];
+    *out_addr = key_addr;
+    *out_pml4 = key_pml4;
+}
+
+/* Wake up to `max_wake` waiters matching `(key_addr, key_pml4, bitset)`. */
+static uint32_t futex_wake_key(uint32_t *key_addr, uint64_t key_pml4,
+                               uint32_t max_wake, uint32_t bitset) {
+    if (max_wake == 0 ||
+        __atomic_load_n(&g_futex_active_waiters, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    uint64_t irq = futex_lock_irqsave();
+    uint32_t waking = 0;
+    uint32_t wake_ids[MAX_TASKS];
+    for (unsigned int i = 0; i < MAX_TASKS && waking < max_wake; i++) {
+        futex_waiter_t *waiter = &futex_waiters[i];
+        if (!waiter->used || waiter->woken ||
+            waiter->address != key_addr ||
+            waiter->pml4 != key_pml4 ||
+            !(waiter->bitset & bitset))
+            continue;
+        __atomic_store_n(&waiter->woken, 1, __ATOMIC_RELEASE);
+        wake_ids[waking++] = waiter->task_id;
     }
-    if (create && empty) {
-        memset(empty, 0, sizeof(*empty));
-        empty->address = key_addr;
-        empty->pml4 = key_pml4;
-        return empty;
-    }
-    return NULL;
+    futex_unlock_irqrestore(irq);
+    for (uint32_t i = 0; i < waking; i++)
+        task_wake_by_id(wake_ids[i]);
+    return waking;
 }
 
 int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
@@ -4765,37 +5058,118 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
     if (!address || ((uintptr_t)address & (sizeof(uint32_t) - 1)))
         return compat_set_errno(EINVAL);
 
-    (void)address2;
     int is_private = (operation & 128) != 0;
     int command = operation & LINUX_FUTEX_COMMAND_MASK;
     int bitset_wait = command == LINUX_FUTEX_WAIT_BITSET;
     int bitset_wake = command == LINUX_FUTEX_WAKE_BITSET;
     if ((bitset_wait || bitset_wake) && bitset == 0)
         return compat_set_errno(EINVAL);
-    if (!bitset_wait && !bitset_wake)
+    if (!bitset_wait && !bitset_wake &&
+        command != LINUX_FUTEX_WAKE_OP &&
+        command != LINUX_FUTEX_CMP_REQUEUE)
         bitset = LINUX_FUTEX_BITSET_MATCH_ANY;
 
     if (command == LINUX_FUTEX_WAKE || bitset_wake) {
-        uint64_t irq = futex_lock_irqsave();
-        futex_slot_t *slot = futex_find(address, 0, is_private);
-        if (!slot || value == 0) {
-            futex_unlock_irqrestore(irq);
+        if (value == 0 ||
+            __atomic_load_n(&g_futex_active_waiters, __ATOMIC_ACQUIRE) == 0)
             return 0;
+        uint32_t *key_addr = NULL;
+        uint64_t key_pml4 = 0;
+        futex_key_of(address, is_private, &key_addr, &key_pml4);
+        return (int)futex_wake_key(key_addr, key_pml4, value, bitset);
+    }
+
+    if (command == LINUX_FUTEX_WAKE_OP) {
+        if (!address2 || ((uintptr_t)address2 & (sizeof(uint32_t) - 1)))
+            return compat_set_errno(EINVAL);
+        uint32_t encoded = bitset;
+        int op = (int)((encoded >> 28) & 7u);
+        int cmp = (int)((encoded >> 24) & 0xfu);
+        int32_t oparg = ((int32_t)(encoded << 8)) >> 20;
+        int32_t cmparg = ((int32_t)(encoded << 20)) >> 20;
+        if (encoded & (1u << 31))
+            oparg = (int32_t)(1u << (oparg & 31));
+        if (op > 4 || cmp > 5)
+            return compat_set_errno(ENOSYS);
+
+        int32_t oldval = 0;
+        uint32_t cur = __atomic_load_n(address2, __ATOMIC_RELAXED);
+        for (;;) {
+            uint32_t nval = cur;
+            switch (op) {
+            case 0: nval = (uint32_t)oparg; break;
+            case 1: nval = (uint32_t)((int32_t)cur + oparg); break;
+            case 2: nval = cur | (uint32_t)oparg; break;
+            case 3: nval = cur & ~(uint32_t)oparg; break;
+            case 4: nval = cur ^ (uint32_t)oparg; break;
+            }
+            if (__atomic_compare_exchange_n(address2, &cur, nval, 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                oldval = (int32_t)cur;
+                break;
+            }
         }
-        uint32_t waking = 0;
+        uint32_t *k1_addr = NULL;
+        uint64_t k1_pml4 = 0;
+        futex_key_of(address, is_private, &k1_addr, &k1_pml4);
+        uint32_t woken = futex_wake_key(k1_addr, k1_pml4, value,
+                                        LINUX_FUTEX_BITSET_MATCH_ANY);
+        int do_wake2 = 0;
+        switch (cmp) {
+        case 0: do_wake2 = (oldval == cmparg); break;
+        case 1: do_wake2 = (oldval != cmparg); break;
+        case 2: do_wake2 = (oldval <  cmparg); break;
+        case 3: do_wake2 = (oldval <= cmparg); break;
+        case 4: do_wake2 = (oldval >  cmparg); break;
+        case 5: do_wake2 = (oldval >= cmparg); break;
+        }
+        if (do_wake2) {
+            uint32_t val2 = (uint32_t)(uintptr_t)opaque_timeout;
+            uint32_t *k2_addr = NULL;
+            uint64_t k2_pml4 = 0;
+            futex_key_of(address2, is_private, &k2_addr, &k2_pml4);
+            woken += futex_wake_key(k2_addr, k2_pml4, val2,
+                                    LINUX_FUTEX_BITSET_MATCH_ANY);
+        }
+        return (int)woken;
+    }
+
+    if (command == LINUX_FUTEX_REQUEUE || command == LINUX_FUTEX_CMP_REQUEUE) {
+        if (!address2 || ((uintptr_t)address2 & (sizeof(uint32_t) - 1)))
+            return compat_set_errno(EINVAL);
+        uint32_t *k1_addr = NULL, *k2_addr = NULL;
+        uint64_t k1_pml4 = 0, k2_pml4 = 0;
+        futex_key_of(address, is_private, &k1_addr, &k1_pml4);
+        futex_key_of(address2, is_private, &k2_addr, &k2_pml4);
+        uint32_t val2 = (uint32_t)(uintptr_t)opaque_timeout;
+        uint64_t irq = futex_lock_irqsave();
+        if (command == LINUX_FUTEX_CMP_REQUEUE &&
+            __atomic_load_n(address, __ATOMIC_ACQUIRE) != bitset) {
+            futex_unlock_irqrestore(irq);
+            return compat_set_errno(EAGAIN);
+        }
+        uint32_t waking = 0, requeued = 0;
         uint32_t wake_ids[MAX_TASKS];
-        for (unsigned int i = 0; i < MAX_TASKS && waking < value; i++) {
-            futex_waiter_t *waiter = &slot->waiters[i];
+        for (unsigned int i = 0; i < MAX_TASKS; i++) {
+            futex_waiter_t *waiter = &futex_waiters[i];
             if (!waiter->used || waiter->woken ||
-                !(waiter->bitset & bitset))
+                waiter->address != k1_addr || waiter->pml4 != k1_pml4)
                 continue;
-            __atomic_store_n(&waiter->woken, 1, __ATOMIC_RELEASE);
-            wake_ids[waking++] = waiter->task_id;
+            if (waking < value) {
+                __atomic_store_n(&waiter->woken, 1, __ATOMIC_RELEASE);
+                wake_ids[waking++] = waiter->task_id;
+            } else if (requeued < val2) {
+                waiter->address = k2_addr;
+                waiter->pml4 = k2_pml4;
+                requeued++;
+            } else {
+                break;
+            }
         }
         futex_unlock_irqrestore(irq);
         for (uint32_t i = 0; i < waking; i++)
             task_wake_by_id(wake_ids[i]);
-        return (int)waking;
+        return (int)(command == LINUX_FUTEX_CMP_REQUEUE ? (waking + requeued) : waking);
     }
     if (command != LINUX_FUTEX_WAIT && !bitset_wait)
         return compat_set_errno(ENOSYS);
@@ -4824,29 +5198,32 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
         }
     }
 
+    uint32_t *key_addr = NULL;
+    uint64_t key_pml4 = 0;
+    futex_key_of(address, is_private, &key_addr, &key_pml4);
     uint64_t irq = futex_lock_irqsave();
     if (__atomic_load_n(address, __ATOMIC_ACQUIRE) != value) {
         futex_unlock_irqrestore(irq);
         return compat_set_errno(EAGAIN);
     }
-    futex_slot_t *slot = futex_find(address, 1, is_private);
-    if (!slot) {
-        futex_unlock_irqrestore(irq);
-        console_puts("[COMPAT-FULL] futex_slots\n");
-        return compat_set_errno(ENOMEM);
-    }
     futex_waiter_t *waiter = NULL;
     for (unsigned int i = 0; i < MAX_TASKS; i++) {
-        if (slot->waiters[i].used) continue;
-        waiter = &slot->waiters[i];
+        if (futex_waiters[i].used) continue;
+        waiter = &futex_waiters[i];
         memset(waiter, 0, sizeof(*waiter));
         waiter->used = 1;
         waiter->task_id = compat_task() ? compat_task()->id : 0;
         waiter->bitset = bitset;
+        waiter->address = key_addr;
+        waiter->pml4 = key_pml4;
+        __atomic_fetch_add(&g_futex_active_waiters, 1, __ATOMIC_RELEASE);
         break;
     }
     futex_unlock_irqrestore(irq);
-    if (!waiter) return compat_set_errno(EAGAIN);
+    if (!waiter) {
+        console_puts("[COMPAT-FULL] futex_waiters\n");
+        return compat_set_errno(EAGAIN);
+    }
     uint64_t deadline = timeout_deadline(timeout_ms);
 
     int result = 0;
@@ -4861,19 +5238,13 @@ int linux_compat_futex6(uint32_t *address, int operation, uint32_t value,
             result = compat_set_errno(ETIMEDOUT);
             break;
         }
-        if (spins++ < 2) task_yield();
+        if (spins++ < 8U) task_yield();
         else task_sleep_ticks(1);
     }
 
     irq = futex_lock_irqsave();
     memset(waiter, 0, sizeof(*waiter));
-    int any_waiters = 0;
-    for (unsigned int i = 0; i < MAX_TASKS; i++)
-        if (slot->waiters[i].used) any_waiters = 1;
-    if (!any_waiters) {
-        slot->address = NULL;
-        slot->pml4 = 0;
-    }
+    __atomic_fetch_sub(&g_futex_active_waiters, 1, __ATOMIC_RELEASE);
     futex_unlock_irqrestore(irq);
     return result;
 }

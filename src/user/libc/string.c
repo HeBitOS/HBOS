@@ -3,6 +3,24 @@
 
 void *memset(void *s, int c, size_t n) {
     unsigned char *p = (unsigned char *)s;
+#if defined(__x86_64__)
+    if (n >= 64) {
+        unsigned char *d = p;
+        size_t cnt = n;
+        __asm__ volatile("rep stosb"
+                         : "+D"(d), "+c"(cnt)
+                         : "a"((unsigned char)c)
+                         : "memory");
+        return s;
+    }
+#endif
+    if (n >= 16) {
+        uint64_t word = (uint64_t)(unsigned char)c * 0x0101010101010101ULL;
+        while (n && ((uintptr_t)p & 7u)) { *p++ = (unsigned char)c; n--; }
+        uint64_t *w = (uint64_t *)p;
+        while (n >= 8) { *w++ = word; n -= 8; }
+        p = (unsigned char *)w;
+    }
     while (n--) *p++ = (unsigned char)c;
     return s;
 }
@@ -10,6 +28,26 @@ void *memset(void *s, int c, size_t n) {
 void *memcpy(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
+#if defined(__x86_64__)
+    if (n >= 64) {
+        unsigned char *d8 = d;
+        const unsigned char *s8 = s;
+        size_t cnt = n;
+        __asm__ volatile("rep movsb"
+                         : "+D"(d8), "+S"(s8), "+c"(cnt)
+                         :
+                         : "memory");
+        return dst;
+    }
+#endif
+    if (n >= 16 && (((uintptr_t)d ^ (uintptr_t)s) & 7u) == 0) {
+        while (n && ((uintptr_t)d & 7u)) { *d++ = *s++; n--; }
+        uint64_t *dw = (uint64_t *)d;
+        const uint64_t *sw = (const uint64_t *)s;
+        while (n >= 8) { *dw++ = *sw++; n -= 8; }
+        d = (unsigned char *)dw;
+        s = (const unsigned char *)sw;
+    }
     while (n--) *d++ = *s++;
     return dst;
 }

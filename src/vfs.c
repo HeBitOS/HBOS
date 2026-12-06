@@ -60,6 +60,24 @@ static vfs_node_t vfs_virtual_dirs[] = {
 static volatile int vfs_fs_busy;
 static task_t *vfs_fs_owner;   /* 只由持有者读写（持锁期间禁止本核抢占） */
 static int vfs_fs_depth;
+static uintptr_t vfs_fs_caller;
+
+int vfs_fs_held_by_current(uintptr_t *caller_out) {
+    task_t *self = task_current();
+    if (!self || vfs_fs_owner != self) return 0;
+    if (caller_out) *caller_out = vfs_fs_caller;
+    return vfs_fs_depth;
+}
+
+void vfs_fs_release_owner(void *task_ptr) {
+    task_t *task = (task_t *)task_ptr;
+    if (!task || vfs_fs_owner != task) return;
+    int d = vfs_fs_depth;
+    vfs_fs_depth = 0;
+    vfs_fs_owner = 0;
+    __sync_lock_release(&vfs_fs_busy);
+    while (d-- > 0) task_preempt_enable();
+}
 
 void vfs_fs_lock(void) {
     task_t *self = task_current();
@@ -69,13 +87,63 @@ void vfs_fs_lock(void) {
         vfs_fs_depth++;
         return;
     }
+    uint32_t wait_rounds = 0;
     while (__sync_lock_test_and_set(&vfs_fs_busy, 1)) {
+        task_t *owner = vfs_fs_owner;
+        if (owner && owner->state == TASK_TERMINATED) {
+            vfs_fs_depth = 0;
+            vfs_fs_owner = 0;
+            __sync_lock_release(&vfs_fs_busy);
+            continue;
+        }
+        wait_rounds++;
+        if (wait_rounds == 200000u) {
+            extern void console_puts(const char *s);
+            extern void console_putchar(char c);
+            console_puts("[VFS-STUCK] waiter=");
+            console_puts(self->name);
+            console_puts(" owner=");
+            console_puts(owner ? owner->name : "(null)");
+            if (owner) {
+                console_puts(" oid=");
+                char b[16]; int i = 0; uint32_t v = owner->id; char t[16]; int j = 0;
+                if (!v) b[i++] = '0';
+                else { while (v) { t[j++] = (char)('0' + v % 10); v /= 10; } while (j) b[i++] = t[--j]; }
+                b[i] = 0; console_puts(b);
+                console_puts(" st="); console_putchar((char)('0' + (int)owner->state));
+                console_puts(" cpu="); console_putchar((char)('0' + (int)owner->cpu));
+                console_puts(" onr=0x");
+                for (int sh = 28; sh >= 0; sh -= 4) {
+                    unsigned d = (unsigned)((owner->last_syscall_nr >> sh) & 0xf);
+                    console_putchar((char)(d < 10 ? '0' + d : 'a' + d - 10));
+                }
+                console_puts(" oa0=0x");
+                for (int sh = 28; sh >= 0; sh -= 4) {
+                    unsigned d = (unsigned)((owner->last_syscall_a0 >> sh) & 0xf);
+                    console_putchar((char)(d < 10 ? '0' + d : 'a' + d - 10));
+                }
+            }
+            console_puts(" caller=0x");
+            uintptr_t c = vfs_fs_caller;
+            for (int sh = 60; sh >= 0; sh -= 4) {
+                unsigned d = (unsigned)((c >> sh) & 0xf);
+                console_putchar((char)(d < 10 ? '0' + d : 'a' + d - 10));
+            }
+            console_putchar('\n');
+        }
         task_preempt_enable();         /* 等待期间必须可被调度，否则死等 */
-        task_yield();
+        for (int spin = 0; spin < 64 && vfs_fs_busy; spin++)
+            __asm__ volatile("pause");
+        if (vfs_fs_busy) {
+            extern void task_yield_if_runnable(void);
+            task_yield_if_runnable();
+            if (vfs_fs_busy) task_yield();
+        }
         task_preempt_disable();
     }
     vfs_fs_owner = self;
     vfs_fs_depth = 1;
+    vfs_fs_caller = (uintptr_t)__builtin_return_address(0);
 }
 
 void vfs_fs_unlock(void) {
@@ -349,10 +417,7 @@ int vfs_init(void) {
     devfs_init();
     int result = fs_init();
     if (result < 0) return result;
-    for (uint32_t i = 0; i < fs_get_count(); i++) {
-        file_t *file = fs_get_file(i);
-        if (file && file->used && file->type == 2) vfs_symlink_count++;
-    }
+    vfs_symlink_count = fs_count_symlinks();
     return 0;
 }
 
@@ -403,8 +468,13 @@ static vfs_node_t *vfs_lookup_raw(const char *path) {
         if (tmpfs_is_mounted(path)) return tmpfs_lookup(path);
     }
     for (uint32_t i = 0; i < sizeof(vfs_virtual_dirs) / sizeof(vfs_virtual_dirs[0]); i++) {
-        if (strcmp(path, vfs_virtual_dirs[i].name) == 0)
+        if (strcmp(path, vfs_virtual_dirs[i].name) == 0) {
+            if (strcmp(path, "/bin") == 0 || strcmp(path, "/home") == 0) {
+                file_t *disk = fs_find_file(path);
+                if (disk) return &disk->node;
+            }
             return &vfs_virtual_dirs[i];
+        }
     }
     if (path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
         path[3] == 'o' && path[4] == 'c' && path[5] == '/') {
@@ -572,6 +642,10 @@ vfs_node_t *vfs_symlink(const char *path, const char *target) {
     return link ? &link->node : NULL;
 }
 
+void vfs_note_symlink(void) {
+    __atomic_add_fetch(&vfs_symlink_count, 1U, __ATOMIC_RELAXED);
+}
+
 /** 按路径删除 VFS 节点，通过节点操作接口调用底层 unlink */
 int vfs_unlink(const char *path) {
     vfs_node_t *node = vfs_lookup_nofollow(path);
@@ -580,6 +654,7 @@ int vfs_unlink(const char *path) {
     int result = node->ops->unlink(node);
     vfs_fs_unlock();
     if (result == 0) {
+        linux_compat_shm_invalidate(node);
         if (node->type == VFS_NODE_SYMLINK && vfs_symlink_count)
             vfs_symlink_count--;
         linux_compat_inotify_notify(path, LINUX_IN_DELETE_SELF, 0);
@@ -620,6 +695,7 @@ static int vfs_rename_nolock(const char *old_path, const char *new_path,
             if (!target->ops || !target->ops->unlink ||
                 target->ops->unlink(target) < 0)
                 return -1;
+            linux_compat_shm_invalidate(target);
             if (target->type == VFS_NODE_SYMLINK && vfs_symlink_count)
                 vfs_symlink_count--;
         }
@@ -649,6 +725,8 @@ int vfs_rename(const char *old_path, const char *new_path, int replace) {
 int vfs_read(vfs_node_t *node, uint32_t offset, void *buf, uint32_t count) {
     if (!node || !node->ops || !node->ops->read) return -1;
     if (!buf && count) return -EINVAL;
+    if (node->type == VFS_NODE_CHARDEV)
+        return node->ops->read(node, offset, buf, count);
     uint8_t *out = (uint8_t *)buf;
     uint32_t done = 0;
     while (done < count) {
@@ -673,6 +751,8 @@ int vfs_read(vfs_node_t *node, uint32_t offset, void *buf, uint32_t count) {
 int vfs_write(vfs_node_t *node, uint32_t offset, const void *buf, uint32_t count) {
     if (!node || !node->ops || !node->ops->write) return -1;
     if (!buf && count) return -EINVAL;
+    if (node->type == VFS_NODE_CHARDEV)
+        return node->ops->write(node, offset, buf, count);
     const uint8_t *in = (const uint8_t *)buf;
     uint32_t done = 0;
     while (done < count) {
@@ -704,6 +784,7 @@ int vfs_truncate(vfs_node_t *node, uint32_t size) {
     vfs_fs_unlock();
     if (result == 0) {
         if (size == 0) {
+            linux_compat_shm_invalidate(node);
             node->size = 0;
             node->capacity = 0;
         } else if (size > node->size) {
@@ -779,8 +860,38 @@ int vfs_rmdir(const char *path) {
     return result;
 }
 
+static const char *vfs_dir_resolve_nolock(const char *path,
+                                          char resolved[VFS_MAX_NAME]) {
+    if (!path || !vfs_symlink_count || path[0] != '/') return path;
+    vfs_node_t *raw = vfs_lookup_raw(path);
+    if (raw && raw->type == VFS_NODE_DIR) return path;
+    if (vfs_expand_symlinks(path, 1, resolved) == 0) return resolved;
+    return path;
+}
+
+int vfs_resolve_symlinks(const char *path, char *out, uint32_t cap) {
+    if (!path || !out || cap == 0) return -1;
+    char expanded[VFS_MAX_NAME];
+    vfs_fs_lock();
+    int rc = 0;
+    if (vfs_symlink_count && path[0] == '/') {
+        rc = vfs_expand_symlinks(path, 1, expanded);
+    } else {
+        if (strlen(path) >= sizeof(expanded)) rc = -1;
+        else strcpy(expanded, path);
+    }
+    vfs_fs_unlock();
+    if (rc < 0) return -1;
+    size_t len = strlen(expanded);
+    if (len + 1 > cap) return -1;
+    memcpy(out, expanded, len + 1);
+    return 0;
+}
+
 static int vfs_opendir_nolock(const char *path) {
     if (!path) return -1;
+    char resolved[VFS_MAX_NAME];
+    path = vfs_dir_resolve_nolock(path, resolved);
     if (tmpfs_is_mounted(path)) {
         vfs_node_t *node = tmpfs_lookup(path);
         if (!node || node->type != VFS_NODE_DIR) return -1;
@@ -819,6 +930,8 @@ int vfs_opendir(const char *path) {
 int vfs_readdir(const char *path, char *name, uint32_t *type) {
     if (!path || !name || !type) return -1;
     vfs_fs_lock();
+    char resolved[VFS_MAX_NAME];
+    path = vfs_dir_resolve_nolock(path, resolved);
     if (strcmp(path, "/") == 0) {
         int ret = vfs_readdir_at("/", vfs_root_readdir_pos, name, type);
         if (ret == 0) vfs_root_readdir_pos++;
@@ -839,6 +952,8 @@ int vfs_readdir(const char *path, char *name, uint32_t *type) {
 static int vfs_readdir_at_nolock(const char *path, uint32_t index, char *name,
                                  uint32_t *type) {
     if (!path || !name || !type) return -1;
+    char resolved[VFS_MAX_NAME];
+    path = vfs_dir_resolve_nolock(path, resolved);
     /* 根目录：合成顶层目录 + 真实文件系统里的项。
      *
      * 早先只枚举硬编码的 roots[]（home/bin/tmp/dev/proc/sys）就返回，导致
@@ -889,8 +1004,9 @@ static int vfs_readdir_at_nolock(const char *path, uint32_t index, char *name,
     /* tmpfs 挂载点：目录内容全部来自内存树 */
     if (tmpfs_is_mounted(path))
         return tmpfs_readdir_at(path, index, name, type);
-    /* devfs 目录（/dev、/proc/...）：先列直接挂载点（/dev → shm），再列 devfs */
+    /* devfs 目录（/dev、/dev/...、/proc/...、/sys/...）：先列直接挂载点（/dev → shm），再列 devfs */
     if (strcmp(path, "/dev") == 0 ||
+        strncmp(path, "/dev/", 5) == 0 ||
         strcmp(path, "/proc") == 0 ||
         strcmp(path, "/sys") == 0 ||
         (path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
@@ -969,6 +1085,8 @@ int vfs_readdir_at(const char *path, uint32_t index, char *name,
 
 int vfs_closedir(const char *path) {
     vfs_fs_lock();
+    char resolved[VFS_MAX_NAME];
+    path = vfs_dir_resolve_nolock(path, resolved);
     int r = 0;
     if (path && strcmp(path, "/") == 0) vfs_root_readdir_pos = 0;
     if (path && tmpfs_is_mounted(path)) {

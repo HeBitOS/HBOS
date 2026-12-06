@@ -30,6 +30,8 @@
  *         fs_format_disk_fat32          格式化磁盘为 FAT32（使用默认/已有范…
  *         fs_install_disk_fat32         在磁盘上安装 FAT32 文件系统（自动选…
  *         fs_install_disk_fat32_at      在指定 LBA 范围安装 FAT32
+ *         fs_install_disk_ext2          在磁盘上安装 ext2 文件系统（推荐，支持 KDE/POSIX）
+ *         fs_install_disk_ext2_part     按指定大小分区并安装 ext2 根分区
  *         fs_install_disk_fat32_partition  把分区表里的第 index 个分区（1 起…
  *         fs_install_boot_grub          让当前 FAT32 盘可独立引导（BIOS…
  *         fs_install_boot_kernel        把内核镜像写入 /boot/hbos.bi…
@@ -61,6 +63,7 @@
  *         fs_read_file_data             读取文件数据
  *         fs_write_file_data            写入文件数据
  *         fs_get_count                  获取已使用文件数
+ *         fs_count_symlinks             统计当前符号链接条目数
  *         fs_get_file                   按索引获取文件
  *         fs_get_node                   按索引获取 VFS 节点
  *         fs_read_file                  读取文件（预留接口）
@@ -100,9 +103,13 @@
 #define RAMFS_MAX_FILES  128
 #define HBFS_MAX_FILES   128
 #define MAX_FILES FS_MAX_FILES   /**< 兼容旧调用点：按内存表容量 */
-#define MAX_FILENAME 128         /**< 文件路径最大长度（含结尾 '\0'） */
+#define MAX_FILENAME 256         /**< 文件路径最大长度（含结尾 '\0'），对齐 VFS_MAX_NAME */
 #define HBFS_NAME_MAX 56         /**< HBFS 磁盘 64B 表项中的文件名最大长度 */
 #define RAMFS_MAX_FILE_SIZE 131072 /**< ramfs/HBFS 单文件最大容量（字节） */
+
+#define FS_CHUNK_SHIFT 10u       /**< 每块 1024 项，固定地址不重搬迁 */
+#define FS_CHUNK_SIZE  (1u << FS_CHUNK_SHIFT)
+#define FS_MAX_CHUNKS  (FS_MAX_FILES / FS_CHUNK_SIZE)
 
 // 文件结构
 typedef struct file {
@@ -112,13 +119,14 @@ typedef struct file {
     uint8_t *data;               /**< 文件数据指针（ramfs 模式下指向内存缓冲区，HBFS 模式下为 NULL） */
     vfs_node_t node;             /**< 对应的 VFS 节点 */
     uint32_t disk_slot;          /**< 磁盘上的槽位索引 */
+    uint64_t fs_ino;             /**< 64 位 inode（XFS 等支持大 inode 号） */
     uint8_t used;                /**< 是否被占用（0=空闲, 1=已使用） */
     uint8_t type; // 0=文件, 1=目录, 2=符号链接
 } file_t;
 
 // 文件系统结构
 typedef struct filesystem {
-    file_t files[FS_MAX_FILES];  /**< 文件表（静态 BSS，不进内核镜像体积） */
+    file_t *chunks[FS_MAX_CHUNKS]; /**< 按 1024 项分块按需分配，消除 57 MiB 静态 BSS */
     uint32_t file_count;         /**< 当前已使用的文件数 */
     uint32_t total_sectors;      /**< 磁盘总扇区数 */
 } filesystem_t;
@@ -151,6 +159,10 @@ int fs_install_disk_at(uint32_t start_lba, uint32_t sectors); /**< 在指定 LBA
 int fs_format_disk_fat32(void);   /**< 格式化磁盘为 FAT32（使用默认/已有范围） */
 int fs_install_disk_fat32(void);  /**< 在磁盘上安装 FAT32 文件系统（自动选择分区范围），成为新装默认格式 */
 int fs_install_disk_fat32_at(uint32_t start_lba, uint32_t sectors); /**< 在指定 LBA 范围安装 FAT32 */
+int fs_install_disk_ext2(void);   /**< 在磁盘上安装可引导 MBR+ext2 根文件系统 */
+int fs_install_disk_ext2_part(uint32_t root_mib, uint32_t data_mib); /**< 自定义分区安装 ext2 */
+int fs_install_disk_fs_part(const char *fs_kind, uint32_t root_mib, uint32_t data_mib); /**< 按指定文件系统格式化并安装 (ext2/ext4/xfs/fat32) */
+int fs_format_and_mount(const char *fs_kind, uint32_t start_lba, uint32_t sectors, const char *label); /**< 在指定 LBA 范围格式化 ext2/ext4/xfs/fat32 并设为当前根 */
 /** 把分区表里的第 index 个分区（1 起）格式化成 FAT32（自定义安装用）。 */
 int fs_install_disk_fat32_partition(int index);
 /** 让当前 FAT32 盘可独立引导（BIOS/GRUB）：写 MBR 引导代码 + core.img +
@@ -195,6 +207,7 @@ int fs_truncate_file(file_t *f); /**< 截断文件（清零大小） */
 uint32_t fs_read_file_data(file_t *f, uint32_t offset, void *buf, uint32_t count); /**< 读取文件数据 */
 int fs_write_file_data(file_t *f, uint32_t offset, const void *buf, uint32_t count); /**< 写入文件数据 */
 uint32_t fs_get_count(void);     /**< 获取已使用文件数 */
+uint32_t fs_count_symlinks(void); /**< 统计符号链接条目数 */
 file_t *fs_get_file(uint32_t index); /**< 按索引获取文件 */
 vfs_node_t *fs_get_node(uint32_t index); /**< 按索引获取 VFS 节点 */
 void fs_read_file(file_t *f);    /**< 读取文件（预留接口） */

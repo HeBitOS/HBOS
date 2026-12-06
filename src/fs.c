@@ -7,6 +7,7 @@
 #include "core/heap.h"
 #include "errno.h"
 #include "ext2.h"
+#include "xfs.h"
 #include "fat32.h"
 #include "fs.h"
 #include "partition.h"
@@ -14,6 +15,11 @@
 #include "graphics/graphics.h"
 #include "string.h"
 #include "sys/stat.h"
+#ifdef HBOS_HOST_TEST
+#include <stdlib.h>
+#else
+#include "core/pmm.h"
+#endif
 
 #define HBFS_MAGIC 0x3146534248ULL /**< HBFS 魔数，对应 "HBFS1" 的小端标记 */
 #define HBFS_VERSION 1             /**< HBFS 版本号 */
@@ -29,7 +35,8 @@
 typedef enum {
     FS_BACKEND_RAM = 0, /**< 内存文件系统后端 */
     FS_BACKEND_HBFS,    /**< 磁盘文件系统后端 */
-    FS_BACKEND_EXT2,    /**< EXT2 文件系统后端 */
+    FS_BACKEND_EXT2,    /**< EXT2/EXT4 文件系统后端 */
+    FS_BACKEND_XFS,     /**< XFS v5 文件系统后端 */
     FS_BACKEND_FAT32,   /**< FAT32 文件系统后端 */
     FS_BACKEND_EXFAT,   /**< exFAT 文件系统后端（只读） */
 } fs_backend_t;
@@ -66,13 +73,17 @@ static uint32_t fs_high_water;    /**< 已用槽位上界（全表扫描的上�
 /* VFS serializes namespace operations. Rebuild this exact-name index when
  * slots change; missing library/QML probes must not scan the whole rootfs. */
 #define FS_NAME_BUCKETS (FS_MAX_FILES * 2u)
+#define FS_DIR_BUCKETS  FS_MAX_FILES
 static uint32_t fs_name_index[FS_NAME_BUCKETS];
+static uint32_t fs_dir_head[FS_DIR_BUCKETS];
+static uint32_t fs_dir_next[FS_MAX_FILES];
 static uint32_t fs_name_index_count;
 static uint32_t fs_name_index_water;
 static int fs_name_index_valid;
 static uint8_t fs_table_full_reported; /**< 文件表溢出只报一次的闸门 */
 static fs_backend_t fs_backend = FS_BACKEND_RAM; /**< 当前文件系统后端类型 */
-static uint8_t ramfs_storage[RAMFS_MAX_FILES][RAMFS_MAX_FILE_SIZE]; /**< ramfs 模式下的文件数据存储区 */
+static uint32_t ramfs_alloc_pages[RAMFS_MAX_FILES]; /**< ramfs 各槽位按需向 PMM 申请的 4 KiB 页数 */
+static uint8_t *ramfs_slot_bufs[RAMFS_MAX_FILES];
 static hbfs_entry_t hbfs_table[HBFS_MAX_FILES]; /**< HBFS 文件表 */
 typedef char hbfs_table_size_must_match_disk_layout[
     sizeof(hbfs_table) == HBFS_TABLE_SECTORS * BLOCK_SECTOR_SIZE ? 1 : -1];
@@ -85,8 +96,10 @@ static int ramfs_vfs_write(vfs_node_t *node, uint32_t offset, const void *buf, u
 static int ramfs_vfs_truncate(vfs_node_t *node, uint32_t size); /**< ramfs VFS 截断操作 */
 static int ramfs_vfs_unlink(vfs_node_t *node);   /**< ramfs VFS 删除操作 */
 
-static ext2_fs_t ext2_fs; /**< EXT2 文件系统实例 */
+static ext2_fs_t ext2_fs; /**< EXT2/EXT4 文件系统实例 */
 static int ext2_try_mount(void);
+static xfs_fs_t xfs_fs;   /**< XFS 文件系统实例 */
+static int xfs_try_mount(void);
 
 static fat32_fs_t fat32_fs; /**< FAT32 文件系统实例 */
 static int fat32_try_mount(void);
@@ -95,6 +108,10 @@ static int ext2_vfs_read(vfs_node_t *node, uint32_t offset, void *buf, uint32_t 
 static int ext2_vfs_write(vfs_node_t *node, uint32_t offset, const void *buf, uint32_t count);
 static int ext2_vfs_truncate(vfs_node_t *node, uint32_t size);
 static int ext2_vfs_unlink(vfs_node_t *node);
+static int xfs_vfs_read(vfs_node_t *node, uint32_t offset, void *buf, uint32_t count);
+static int xfs_vfs_write(vfs_node_t *node, uint32_t offset, const void *buf, uint32_t count);
+static int xfs_vfs_truncate(vfs_node_t *node, uint32_t size);
+static int xfs_vfs_unlink(vfs_node_t *node);
 
 static int fat32_vfs_read(vfs_node_t *node, uint32_t offset, void *buf, uint32_t count);
 static int fat32_vfs_write(vfs_node_t *node, uint32_t offset, const void *buf, uint32_t count);
@@ -159,6 +176,13 @@ static const vfs_ops_t ext2_ops = {
     .write = ext2_vfs_write,
     .truncate = ext2_vfs_truncate,
     .unlink = ext2_vfs_unlink,
+};
+
+static const vfs_ops_t xfs_ops = {
+    .read = xfs_vfs_read,
+    .write = xfs_vfs_write,
+    .truncate = xfs_vfs_truncate,
+    .unlink = xfs_vfs_unlink,
 };
 
 static const vfs_ops_t fat32_ops = {
@@ -254,33 +278,126 @@ static uint32_t ext2_resolve_parent(const char *full_path, char *name_out) {
  *
  * limit 是后端特有的槽位上限（ramfs 数据区只有 RAMFS_MAX_FILES 个），
  * 传 0 表示 MAX_FILES。 */
+/* ── 2-level chunked file_t table + on-demand ramfs pages ─── */
+file_t *fs_file_at(uint32_t idx) {
+    if (idx >= MAX_FILES) return NULL;
+    uint32_t c = idx >> FS_CHUNK_SHIFT;
+    if (!fs.chunks[c]) return NULL;
+    return &fs.chunks[c][idx & (FS_CHUNK_SIZE - 1u)];
+}
+
+file_t *fs_file_ensure(uint32_t idx) {
+    if (idx >= MAX_FILES) return NULL;
+    uint32_t c = idx >> FS_CHUNK_SHIFT;
+    if (!fs.chunks[c]) {
+        size_t bytes = (size_t)FS_CHUNK_SIZE * sizeof(file_t);
+        (void)bytes;
+#ifdef HBOS_HOST_TEST
+        file_t *chunk = (file_t *)calloc(FS_CHUNK_SIZE, sizeof(file_t));
+#else
+        size_t pages = (bytes + 4095u) / 4096u;
+        uint64_t phys = pmm_alloc_blocks(pages);
+        file_t *chunk = (file_t *)(uintptr_t)phys;
+        if (chunk) memset(chunk, 0, bytes);
+#endif
+        if (!chunk) return NULL;
+        fs.chunks[c] = chunk;
+    }
+    return &fs.chunks[c][idx & (FS_CHUNK_SIZE - 1u)];
+}
+
+static void fs_clear_chunks(void) {
+    for (uint32_t c = 0; c < FS_MAX_CHUNKS; c++) {
+        if (!fs.chunks[c]) continue;
+        memset(fs.chunks[c], 0, (size_t)FS_CHUNK_SIZE * sizeof(file_t));
+    }
+    fs.file_count = 0;
+    fs_high_water = 0;
+    fs_name_index_valid = 0;
+}
+
+static void ramfs_free_data(file_t *f) {
+    if (!f || f->disk_slot >= RAMFS_MAX_FILES) return;
+    uint32_t slot = f->disk_slot;
+    if (ramfs_slot_bufs[slot]) {
+#ifdef HBOS_HOST_TEST
+        free(ramfs_slot_bufs[slot]);
+#else
+        if (ramfs_alloc_pages[slot])
+            pmm_free_blocks((uint64_t)(uintptr_t)ramfs_slot_bufs[slot], ramfs_alloc_pages[slot]);
+#endif
+        ramfs_slot_bufs[slot] = NULL;
+    }
+    ramfs_alloc_pages[slot] = 0;
+    f->data = NULL;
+}
+
+static int ramfs_ensure_capacity(file_t *f, uint32_t need) {
+    if (!f || need > RAMFS_MAX_FILE_SIZE) return -1;
+    uint32_t slot = f->disk_slot;
+    if (slot >= RAMFS_MAX_FILES) return -1;
+    uint32_t need_pages = (need + 4095u) / 4096u;
+    if (!need_pages) need_pages = 1u;
+    if (ramfs_alloc_pages[slot] >= need_pages && ramfs_slot_bufs[slot]) {
+        f->data = ramfs_slot_bufs[slot];
+        return 0;
+    }
+    uint32_t new_pages = ramfs_alloc_pages[slot] ? ramfs_alloc_pages[slot] : 1u;
+    while (new_pages < need_pages) new_pages *= 2u;
+    if (new_pages > RAMFS_MAX_FILE_SIZE / 4096u) new_pages = RAMFS_MAX_FILE_SIZE / 4096u;
+#ifdef HBOS_HOST_TEST
+    uint8_t *nb = (uint8_t *)calloc(new_pages, 4096u);
+#else
+    uint64_t phys = pmm_alloc_blocks(new_pages);
+    uint8_t *nb = (uint8_t *)(uintptr_t)phys;
+    if (nb) memset(nb, 0, (size_t)new_pages * 4096u);
+#endif
+    if (!nb) return -1;
+    if (ramfs_slot_bufs[slot] && f->size > 0) {
+        memcpy(nb, ramfs_slot_bufs[slot], f->size);
+    }
+    ramfs_free_data(f);
+    ramfs_slot_bufs[slot] = nb;
+    ramfs_alloc_pages[slot] = new_pages;
+    f->data = nb;
+    return 0;
+}
+
 static file_t *fs_claim_slot(uint32_t limit) {
     if (limit == 0 || limit > MAX_FILES) limit = MAX_FILES;
     for (uint32_t i = 0; i < limit; i++) {
-        if (fs.files[i].used) continue;
+        file_t *f = fs_file_ensure(i);
+        if (!f) break;
+        if (f->used) continue;
+#ifndef HBOS_HOST_TEST
+        {
+            extern void linux_compat_shm_invalidate(struct vfs_node *node);
+            linux_compat_shm_invalidate(&f->node);
+        }
+#endif
         if (i >= fs_high_water) fs_high_water = i + 1;
-        return &fs.files[i];
+        return f;
     }
     return NULL;
 }
 
 /** 重置文件系统为 ramfs 模式，初始化所有文件槽位 */
 static void fs_reset_ram(void) {
-    fs.file_count = 0;
-    fs_high_water = 0;
-    fs_name_index_valid = 0;
+    fs_clear_chunks();
     fs.total_sectors = 0;
     fs_backend = FS_BACKEND_RAM;
     hbfs_start_lba = HBFS_DEFAULT_START_LBA;
     hbfs_total_sectors = hbfs_needed_sectors();
     memset(hbfs_table, 0, sizeof(hbfs_table));
 
-    for (uint32_t i = 0; i < MAX_FILES; i++) {
-        file_t *f = &fs.files[i];
+    for (uint32_t i = 0; i < RAMFS_MAX_FILES; i++) {
+        file_t *f = fs_file_ensure(i);
+        if (!f) break;
+        ramfs_free_data(f);
         f->name[0] = '\0';
         f->size = 0;
         f->capacity = RAMFS_MAX_FILE_SIZE;
-        f->data = (i < RAMFS_MAX_FILES) ? ramfs_storage[i] : NULL;
+        f->data = NULL;
         f->node.name[0] = '\0';
         f->node.type = VFS_NODE_FILE;
         f->node.size = 0;
@@ -288,6 +405,7 @@ static void fs_reset_ram(void) {
         f->node.private_data = f;
         f->node.ops = &ramfs_ops;
         f->disk_slot = i;
+        f->fs_ino = 0;
         f->used = 0;
         f->type = 0;
         f->node.uid = 0;
@@ -356,11 +474,10 @@ static int hbfs_load_table(void) {
 
 /** 根据 HBFS 文件表重建内存中的文件结构 */
 static void hbfs_rebuild_files_from_table(void) {
-    fs.file_count = 0;
-    fs_high_water = 0;
-    fs_name_index_valid = 0;
+    fs_clear_chunks();
     for (uint32_t i = 0; i < HBFS_MAX_FILES; i++) {
-        file_t *f = &fs.files[i];
+        file_t *f = fs_file_ensure(i);
+        if (!f) break;
         hbfs_entry_t *e = &hbfs_table[i];
         f->used = e->used ? 1 : 0;
         f->type = e->type;
@@ -465,7 +582,8 @@ static int ext2_scan_cb(void *ctx, const char *name, uint32_t ftype, uint32_t in
     int skip_subtree = is_dir && w && w->prefix &&
                        (strcmp(nm, "dev") == 0 || strcmp(nm, "tmp") == 0);
     if (fs.file_count >= fs_high_water) fs_high_water = fs.file_count + 1;
-    file_t *f = &fs.files[fs.file_count];
+    file_t *f = fs_file_ensure(fs.file_count);
+    if (!f) return 1;
     memcpy(f->name, nm, pos + 1);
     f->size = inode.i_size;
     f->capacity = inode.i_size > RAMFS_MAX_FILE_SIZE ? inode.i_size : RAMFS_MAX_FILE_SIZE;
@@ -493,9 +611,7 @@ static int ext2_scan_cb(void *ctx, const char *name, uint32_t ftype, uint32_t in
 }
 
 static void ext2_rebuild_files(void) {
-    fs.file_count = 0;
-    fs_high_water = 0;
-    fs_name_index_valid = 0;
+    fs_clear_chunks();
     ext2_inode_t root;
     if (ext2_read_inode(&ext2_fs, EXT2_ROOT_INO, &root) < 0) return;
     ext2_walk_t walk = { "", 0 };
@@ -574,6 +690,152 @@ static int ext2_vfs_unlink(vfs_node_t *node) {
         f->name[0] = '\0';
         f->node.name[0] = '\0';
         f->node.size = 0;
+        if (fs.file_count > 0) fs.file_count--;
+    }
+    return ret;
+}
+
+/* ── XFS VFS bridge & scan ──────────────────────────────────── */
+
+typedef struct {
+    const char *prefix;
+    int depth;
+} xfs_walk_t;
+
+static uint64_t xfs_resolve_parent(const char *norm, char *basename_out) {
+    char parent[MAX_FILENAME];
+    const char *last_slash = NULL;
+    for (const char *p = norm; *p; p++) {
+        if (*p == '/') last_slash = p;
+    }
+    if (!last_slash) {
+        strcpy(basename_out, norm);
+        return xfs_fs.rootino;
+    }
+    uint32_t plen = (uint32_t)(last_slash - norm);
+    memcpy(parent, norm, plen);
+    parent[plen] = '\0';
+    strcpy(basename_out, last_slash + 1);
+    uint64_t ino = 0;
+    if (xfs_path_to_inode(&xfs_fs, parent, &ino) < 0) return 0;
+    return ino;
+}
+
+static int xfs_scan_cb(void *ctx, const char *name, uint8_t ftype, uint64_t ino) {
+    if (!name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
+    xfs_walk_t *w = (xfs_walk_t *)ctx;
+    xfs_inode_t inode;
+    if (xfs_read_inode(&xfs_fs, ino, &inode) < 0) return 0;
+
+    uint32_t plen = w && w->prefix ? (uint32_t)strlen(w->prefix) : 0;
+    uint32_t nlen = (uint32_t)strlen(name);
+    if (plen + 1 + nlen >= MAX_FILENAME) return 0;
+
+    char nm[MAX_FILENAME];
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < plen; i++) nm[pos++] = w->prefix[i];
+    if (plen) nm[pos++] = '/';
+    for (uint32_t i = 0; i < nlen; i++) nm[pos++] = name[i];
+    nm[pos] = 0;
+
+    int is_dir = (ftype == XFS_FT_DIR) || ((inode.mode & XFS_S_IFMT) == XFS_S_IFDIR);
+    int is_link = (ftype == XFS_FT_SYMLINK) || ((inode.mode & XFS_S_IFMT) == XFS_S_IFLNK);
+    int skip_subtree = is_dir && w && w->prefix &&
+                       (strcmp(nm, "dev") == 0 || strcmp(nm, "tmp") == 0);
+    if (fs.file_count >= fs_high_water) fs_high_water = fs.file_count + 1;
+    file_t *f = fs_file_ensure(fs.file_count);
+    if (!f) return 1;
+    memcpy(f->name, nm, pos + 1);
+    f->size = (uint32_t)(inode.size > 0xFFFFFFFFULL ? 0xFFFFFFFFU : inode.size);
+    f->capacity = f->size > RAMFS_MAX_FILE_SIZE ? f->size : RAMFS_MAX_FILE_SIZE;
+    f->data = NULL;
+    f->disk_slot = (uint32_t)ino;
+    f->fs_ino = ino;
+    f->used = 1;
+    f->type = is_dir ? 1 : (is_link ? 2 : 0);
+    f->node.type = is_dir ? VFS_NODE_DIR : (is_link ? VFS_NODE_SYMLINK : VFS_NODE_FILE);
+    f->node.size = f->size;
+    f->node.capacity = f->capacity;
+    f->node.private_data = f;
+    f->node.ops = &xfs_ops;
+    f->node.mode = inode.mode;
+    memcpy(f->node.name, f->name, pos + 1);
+    fs.file_count++;
+
+    if (is_dir && !skip_subtree && (!w || w->depth < 12)) {
+        xfs_walk_t child = { nm, w ? w->depth + 1 : 1 };
+        (void)xfs_iter_dir(&xfs_fs, &inode, xfs_scan_cb, &child);
+    }
+    return 0;
+}
+
+static void xfs_rebuild_files(void) {
+    fs_clear_chunks();
+    xfs_inode_t root;
+    if (xfs_read_inode(&xfs_fs, xfs_fs.rootino, &root) < 0) return;
+    xfs_walk_t walk = { "", 0 };
+    (void)xfs_iter_dir(&xfs_fs, &root, xfs_scan_cb, &walk);
+}
+
+static int xfs_vfs_read(vfs_node_t *node, uint32_t offset, void *buf, uint32_t count) {
+    file_t *f = (file_t *)node->private_data;
+    if (!f || !f->used || !buf) return 0;
+    if (offset >= f->size) return 0;
+    uint32_t avail = f->size - offset;
+    if (count > avail) count = avail;
+    xfs_inode_t inode;
+    uint64_t ino = f->fs_ino ? f->fs_ino : (uint64_t)f->disk_slot;
+    if (xfs_read_inode(&xfs_fs, ino, &inode) < 0) return 0;
+    if ((inode.mode & XFS_S_IFMT) == XFS_S_IFLNK) {
+        char target[256];
+        int got = xfs_readlink(&xfs_fs, &inode, target, sizeof(target));
+        if (got <= 0) return 0;
+        uint32_t n = (uint32_t)got;
+        if (offset >= n) return 0;
+        if (count > n - offset) count = n - offset;
+        memcpy(buf, target + offset, count);
+        return (int)count;
+    }
+    return xfs_read_file(&xfs_fs, &inode, offset, (uint8_t *)buf, count);
+}
+
+static int xfs_vfs_write(vfs_node_t *node, uint32_t offset, const void *buf, uint32_t count) {
+    file_t *f = (file_t *)node->private_data;
+    if (!f || !f->used || (!buf && count)) return -1;
+    uint64_t ino = f->fs_ino ? f->fs_ino : (uint64_t)f->disk_slot;
+    int ret = xfs_write_file(&xfs_fs, ino, offset, (const uint8_t *)buf, count);
+    if (ret > 0) {
+        xfs_inode_t inode;
+        if (xfs_read_inode(&xfs_fs, ino, &inode) == 0) {
+            uint32_t sz = (uint32_t)(inode.size > 0xFFFFFFFFULL ? 0xFFFFFFFFU : inode.size);
+            f->size = sz; f->node.size = sz;
+            if (sz > f->capacity) { f->capacity = sz; f->node.capacity = sz; }
+        }
+    }
+    return ret;
+}
+
+static int xfs_vfs_truncate(vfs_node_t *node, uint32_t size) {
+    file_t *f = (file_t *)node->private_data;
+    if (!f || !f->used) return -1;
+    uint64_t ino = f->fs_ino ? f->fs_ino : (uint64_t)f->disk_slot;
+    int ret = xfs_truncate(&xfs_fs, ino, size);
+    if (ret == 0) {
+        f->size = size; f->node.size = size;
+        if (size > f->capacity) { f->capacity = size; f->node.capacity = size; }
+    }
+    return ret;
+}
+
+static int xfs_vfs_unlink(vfs_node_t *node) {
+    file_t *f = (file_t *)node->private_data;
+    if (!f || !f->used) return -1;
+    char basename[MAX_FILENAME];
+    uint64_t parent = xfs_resolve_parent(f->name, basename);
+    if (!parent) return -1;
+    int ret = xfs_unlink(&xfs_fs, parent, basename);
+    if (ret == 0) {
+        f->used = 0; f->name[0] = '\0'; f->node.name[0] = '\0'; f->node.size = 0;
         if (fs.file_count > 0) fs.file_count--;
     }
     return ret;
@@ -683,7 +945,8 @@ static void fat32_rebuild_dir(uint32_t dir_cluster, const char *prefix) {
         memcpy(full + plen, name, nlen);
         full[plen + nlen] = '\0';
         if (fs.file_count >= fs_high_water) fs_high_water = fs.file_count + 1;
-        file_t *f = &fs.files[fs.file_count];
+        file_t *f = fs_file_ensure(fs.file_count);
+        if (!f) break;
         f->size = fsize;
         f->capacity = fsize > RAMFS_MAX_FILE_SIZE ? fsize : RAMFS_MAX_FILE_SIZE;
         f->data = NULL;
@@ -707,9 +970,7 @@ static void fat32_rebuild_dir(uint32_t dir_cluster, const char *prefix) {
 
 /** 从 FAT32 根目录读取文件条目并填充 fs.files[] */
 static void fat32_rebuild_files(void) {
-    fs.file_count = 0;
-    fs_high_water = 0;
-    fs_name_index_valid = 0;
+    fs_clear_chunks();
     fat32_rebuild_dir(fat32_fs.bpb.root_cluster, "");
 }
 
@@ -847,7 +1108,9 @@ typedef struct {
 
 static void exfat_add_entry(const exfat_dirent_t *e, const char *full, int is_dir) {
     if (fs.file_count >= fs_high_water) fs_high_water = fs.file_count + 1;
-    file_t *f = &fs.files[fs.file_count++];
+    file_t *f = fs_file_ensure(fs.file_count);
+    if (!f) return;
+    fs.file_count++;
     f->size = e->size > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)e->size;
     f->capacity = f->size;
     f->data = NULL;
@@ -895,9 +1158,7 @@ static int exfat_emit(void *ctx, const exfat_dirent_t *e) {
 }
 
 static void exfat_rebuild_files(void) {
-    fs.file_count = 0;
-    fs_high_water = 0;
-    fs_name_index_valid = 0;
+    fs_clear_chunks();
     exfat_walk_t root = { "", 0 };
     (void)exfat_iter_dir(&exfat_fs, exfat_fs.root_cluster, exfat_emit, &root);
 }
@@ -1361,12 +1622,25 @@ int fs_retry_mount(void) {
     if (block_init() < 0) return -1;
     if (fs_mount_disk() == 0) return 0;
     if (ext2_try_mount() == 0) {
+        extern uint64_t pit_get_ticks(void);
         int is_ext4 = (ext2_fs.feature_incompat & EXT2_INCOMPAT_EXTENTS) != 0;
         fs_backend = FS_BACKEND_EXT2;
+        fs_puts("[BOOT-T] pre_rebuild="); fs_put_u32((uint32_t)pit_get_ticks()); console_write("\n", 1);
         ext2_rebuild_files();
+        fs_puts("[BOOT-T] post_rebuild="); fs_put_u32((uint32_t)pit_get_ticks()); console_write("\n", 1);
         fs.total_sectors = block_sector_count();
-        fs_puts(is_ext4 ? "fs: ext4 mounted (read-only), files="
+        fs_puts(is_ext4 ? (ext2_fs.read_only ? "fs: ext4 mounted (read-only), files="
+                                             : "fs: ext4 mounted (rw), files=")
                         : "fs: ext2 mounted, files=");
+        fs_put_u32(fs.file_count);
+        console_write("\n", 1);
+        return 0;
+    }
+    if (xfs_try_mount() == 0) {
+        fs_backend = FS_BACKEND_XFS;
+        xfs_rebuild_files();
+        fs.total_sectors = block_sector_count();
+        fs_puts("fs: xfs mounted, files=");
         fs_put_u32(fs.file_count);
         console_write("\n", 1);
         return 0;
@@ -1424,9 +1698,15 @@ int fs_mount_partition(int index) {
         fs.total_sectors = fat32_fs.bpb.total_sectors_32;
         return 0;
     }
-    if (ext2_mount(start, &ext2_fs) == 0) {
+    if (ext4_mount(start, &ext2_fs) == 0) {
         fs_backend = FS_BACKEND_EXT2;
         ext2_rebuild_files();
+        fs.total_sectors = secs;
+        return 0;
+    }
+    if (xfs_mount(start, &xfs_fs) == 0) {
+        fs_backend = FS_BACKEND_XFS;
+        xfs_rebuild_files();
         fs.total_sectors = secs;
         return 0;
     }
@@ -1458,8 +1738,8 @@ int fs_check(fs_check_result_t *out) {
 
     uint32_t seen_names = 0;
     for (uint32_t i = 0; i < fs_high_water; i++) {
-        file_t *f = &fs.files[i];
-        if (!f->used) continue;
+        file_t *f = fs_file_at(i);
+        if (!f || !f->used) continue;
         r.files_seen++;
         r.used_bytes += f->size;
 
@@ -1476,7 +1756,8 @@ int fs_check(fs_check_result_t *out) {
             if (r.errors++ == 0) r.first_error = "vfs size mismatch";
         }
         for (uint32_t j = i + 1; j < fs_high_water; j++) {
-            if (fs.files[j].used && strcmp(f->name, fs.files[j].name) == 0) {
+            file_t *fj = fs_file_at(j);
+            if (fj && fj->used && strcmp(f->name, fj->name) == 0) {
                 if (r.errors++ == 0) r.first_error = "duplicate file name";
             }
         }
@@ -1493,10 +1774,12 @@ int fs_check(fs_check_result_t *out) {
             if (r.errors++ == 0) r.first_error = "invalid hbfs superblock";
         }
         for (uint32_t i = 0; i < HBFS_MAX_FILES; i++) {
-            if (fs.files[i].used != (hbfs_table[i].used ? 1 : 0)) {
+            file_t *fi = fs_file_at(i);
+            uint8_t u = (fi && fi->used) ? 1 : 0;
+            if (u != (hbfs_table[i].used ? 1 : 0)) {
                 if (r.errors++ == 0) r.first_error = "hbfs table mismatch";
             }
-            if (fs.files[i].used && hbfs_table[i].size != fs.files[i].size) {
+            if (u && hbfs_table[i].size != fi->size) {
                 if (r.errors++ == 0) r.first_error = "hbfs size mismatch";
             }
         }
@@ -1699,6 +1982,79 @@ int fs_install_disk_fat32_at(uint32_t start, uint32_t sectors) {
     return fat32_format_range(start, sectors);
 }
 
+int fs_format_and_mount(const char *fs_kind, uint32_t start_lba, uint32_t sectors, const char *label) {
+    fs_error = "ok";
+    if (!fs_kind || !sectors) return fs_fail("格式化参数无效");
+    const char *lbl = (label && label[0]) ? label : "HBOS";
+    if (strcmp(fs_kind, "fat32") == 0) {
+        if (fat32_format_range(start_lba, sectors) < 0) return fs_fail("FAT32 格式化失败");
+        hbfs_start_lba = start_lba;
+        hbfs_total_sectors = sectors;
+        return 0;
+    }
+    if (strcmp(fs_kind, "xfs") == 0) {
+        if (xfs_format(start_lba, sectors, lbl) < 0) return fs_fail("XFS 格式化失败（至少需要 16 MiB）");
+        if (xfs_mount(start_lba, &xfs_fs) < 0) return fs_fail(xfs_last_error());
+        fs_backend = FS_BACKEND_XFS;
+        hbfs_start_lba = start_lba;
+        hbfs_total_sectors = sectors;
+        xfs_rebuild_files();
+        fs.total_sectors = block_sector_count();
+        return 0;
+    }
+    int is_ext4 = (strcmp(fs_kind, "ext4") == 0);
+    if (is_ext4) {
+        if (ext4_format(start_lba, sectors, lbl) < 0) return fs_fail("写入 ext4 文件系统失败");
+        if (ext4_mount(start_lba, &ext2_fs) < 0) return fs_fail(ext2_last_error());
+    } else {
+        if (ext2_format(start_lba, sectors, lbl) < 0) return fs_fail("写入 ext2 文件系统失败");
+        if (ext2_mount(start_lba, &ext2_fs) < 0) return fs_fail(ext2_last_error());
+    }
+    fs_backend = FS_BACKEND_EXT2;
+    hbfs_start_lba = start_lba;
+    hbfs_total_sectors = sectors;
+    ext2_rebuild_files();
+    fs.total_sectors = block_sector_count();
+    return 0;
+}
+
+int fs_install_disk_fs_part(const char *fs_kind, uint32_t root_mib, uint32_t data_mib) {
+    fs_error = "ok";
+    if (block_init() < 0) return fs_fail("未检测到可写硬盘");
+    uint32_t total = block_sector_count();
+    uint32_t start = HBFS_DEFAULT_START_LBA;
+    if (total <= start + 1024U) return fs_fail("硬盘空间不足（需要至少 2 MiB）");
+    uint32_t avail = total - start;
+    uint32_t sectors = avail;
+    if (root_mib > 0) {
+        uint32_t req = root_mib * 2048U;
+        if (req < 4096U) req = 4096U;
+        if (req < avail) sectors = req;
+    }
+
+    uint8_t mbr[BLOCK_SECTOR_SIZE] __attribute__((aligned(2)));
+    memset(mbr, 0, sizeof(mbr));
+    uint8_t ptype = (strcmp(fs_kind, "fat32") == 0) ? 0x0CU : 0x83U;
+    write_mbr_entry(mbr + 446, 0x80, ptype, start, sectors);
+    if (avail > sectors + 2048U) {
+        uint32_t remain = avail - sectors;
+        uint32_t p2_sectors = (data_mib > 0 && data_mib * 2048U < remain)
+                                  ? (data_mib * 2048U) : remain;
+        write_mbr_entry(mbr + 462, 0x00, 0x83, start + sectors, p2_sectors);
+    }
+    mbr[510] = 0x55; mbr[511] = 0xAA;
+    if (block_write_sector(0, mbr) < 0) return fs_fail("写入 MBR 分区表失败");
+    return fs_format_and_mount(fs_kind, start, sectors, "HBOS");
+}
+
+int fs_install_disk_ext2_part(uint32_t root_mib, uint32_t data_mib) {
+    return fs_install_disk_fs_part("ext2", root_mib, data_mib);
+}
+
+int fs_install_disk_ext2(void) {
+    return fs_install_disk_fs_part("ext2", 0, 0);
+}
+
 /* ─────────── 可引导安装（BIOS=GRUB） ───────────
  *
  * `install auto` 此前只准备存储（写分区表 + 格式化 FAT32），从不写 MBR 前
@@ -1738,19 +2094,51 @@ static int grub_write_boot_blocks(void) {
     memcpy(mbr, boot, GRUB_BOOT_CODE_LEN);
     if (block_write_sector(0, mbr) < 0) return fs_fail("写入 MBR 引导代码失败");
 
-    /* core.img 从 LBA1 起连续写入。注意不能超出第一个分区起点（通常
-     * LBA2048），否则会踩坏 FAT 引导扇区——core.img 约 160KB（313 扇区），
-     * 而空隙有 2047 扇区，正常装得下；这里显式校验以防异常布局。 */
+    /* 判断 MBR 还是保护性 MBR(GPT)：
+     * - 标准 MBR：core.img 写到 LBA 1..，位于第一个分区之前；
+     * - GPT：LBA 1..33 被主 GPT 占用，必须寻找 BIOS Boot 分区（典型 LBA 34..2047）
+     *   并将 boot.img[0x5c] (LBA0->core) 与 core.img[0x1f4] (diskboot 下一扇区) 重定位。 */
     uint32_t core_sectors = (core_len + BLOCK_SECTOR_SIZE - 1) / BLOCK_SECTOR_SIZE;
-    uint32_t first_part_lba = 0;
-    for (uint32_t i = 0; i < 4; i++) {
-        uint8_t *e = mbr + 446 + i * 16;
-        uint32_t lba = get_le32(e + 8);
-        if (e[4] != 0 && lba > 0 && (first_part_lba == 0 || lba < first_part_lba))
-            first_part_lba = lba;
+    uint32_t core_start_lba = 1;
+    uint32_t gap_limit_lba = 0;
+    if (mbr[446 + 4] == 0xEE) {
+        partition_entry_t gparts[PART_MAX_ENTRIES];
+        int gn = partition_parse(fs_part_read, NULL, gparts, PART_MAX_ENTRIES);
+        if (gn <= 0) return fs_fail("GPT 分区表无效，无法安装 GRUB");
+        uint32_t bb_start = 0, bb_secs = 0, lowest_part = 0;
+        for (int i = 0; i < gn; i++) {
+            if (!gparts[i].present) continue;
+            if (gparts[i].type == PART_TYPE_BIOS_BOOT) {
+                bb_start = (uint32_t)gparts[i].start_lba;
+                bb_secs = (uint32_t)gparts[i].sectors;
+            } else if (!lowest_part || gparts[i].start_lba < lowest_part) {
+                lowest_part = (uint32_t)gparts[i].start_lba;
+            }
+        }
+        if (bb_start >= 34 && bb_secs >= core_sectors) {
+            core_start_lba = bb_start;
+            gap_limit_lba = bb_start + bb_secs;
+        } else if (lowest_part >= 34u + core_sectors) {
+            core_start_lba = 34u;
+            gap_limit_lba = lowest_part;
+        } else {
+            return fs_fail("GPT 缺少至少 200KB 的 BIOS Boot 分区 (LBA 34 起)");
+        }
+        uint64_t cs64 = (uint64_t)core_start_lba;
+        memcpy(mbr + 0x5C, &cs64, 8);
+        if (block_write_sector(0, mbr) < 0) return fs_fail("回写 GPT boot.img 扇区指针失败");
+    } else {
+        for (uint32_t i = 0; i < 4; i++) {
+            uint8_t *e = mbr + 446 + i * 16;
+            uint32_t lba = get_le32(e + 8);
+            if (e[4] != 0 && e[4] != 0xEE && lba > 0 && (gap_limit_lba == 0 || lba < gap_limit_lba))
+                gap_limit_lba = lba;
+        }
+        if (gap_limit_lba && 1u + core_sectors > gap_limit_lba)
+            return fs_fail("core.img 超出 MBR 后空隙");
     }
-    if (first_part_lba && 1u + core_sectors > first_part_lba)
-        return fs_fail("core.img 超出 MBR 后空隙");
+    if (gap_limit_lba && core_start_lba + core_sectors > gap_limit_lba)
+        return fs_fail("core.img 超出引导区域容量");
 
     for (uint32_t i = 0; i < core_sectors; i++) {
         uint8_t sec[BLOCK_SECTOR_SIZE] __attribute__((aligned(2)));
@@ -1759,7 +2147,11 @@ static int grub_write_boot_blocks(void) {
         if (n > BLOCK_SECTOR_SIZE) n = BLOCK_SECTOR_SIZE;
         memset(sec, 0, sizeof(sec));
         memcpy(sec, core + off, n);
-        if (block_write_sector(1 + i, sec) < 0) return fs_fail("写入 core.img 失败");
+        if (i == 0 && core_start_lba != 1u) {
+            uint64_t next64 = (uint64_t)core_start_lba + 1ULL;
+            memcpy(sec + 0x1F4, &next64, 8);
+        }
+        if (block_write_sector(core_start_lba + i, sec) < 0) return fs_fail("写入 core.img 失败");
     }
     return 0;
 }
@@ -1785,7 +2177,9 @@ uint32_t fs_grub_core_image_size(void) {
 int fs_install_boot_grub(void) {
     fs_error = "ok";
     if (block_init() < 0) return fs_fail("未检测到可写硬盘");
-    if (fs_backend != FS_BACKEND_FAT32) return fs_fail("需要先 install auto（FAT32）");
+    if (fs_backend != FS_BACKEND_FAT32 && fs_backend != FS_BACKEND_EXT2 &&
+        fs_backend != FS_BACKEND_XFS)
+        return fs_fail("需要先格式化为 ext4/ext2/xfs 或 FAT32 分区");
 
     if (grub_write_boot_blocks() < 0) return -1;
 
@@ -1865,7 +2259,9 @@ const uint8_t *fs_boot_module_image(uint32_t *out_len) {
 int fs_install_boot_kernel(const uint8_t *data, uint32_t len) {
     fs_error = "ok";
     if (!data || len == 0) return fs_fail("内核镜像无效");
-    if (fs_backend != FS_BACKEND_FAT32) return fs_fail("需要先 install auto（FAT32）");
+    if (fs_backend != FS_BACKEND_FAT32 && fs_backend != FS_BACKEND_EXT2 &&
+        fs_backend != FS_BACKEND_XFS)
+        return fs_fail("需要先格式化为 ext4/ext2/xfs 或 FAT32 分区");
     if (!vfs_lookup("/boot")) {
         if (vfs_mkdir("/boot") < 0 && !vfs_lookup("/boot"))
             return fs_fail("创建 /boot 失败");
@@ -1922,44 +2318,58 @@ int fs_install_disk_fat32_partition(int index) {
     return fs_install_disk_fat32_at((uint32_t)start, (uint32_t)secs);
 }
 
-/** 尝试挂载 EXT2 分区（扫描 MBR 中类型 0x83 的分区） */
+/** 尝试挂载 EXT2/EXT4 分区（扫描 MBR/GPT 中类型 0x83 的分区） */
 static int ext2_try_mount(void) {
     static partition_entry_t parts[PART_MAX_ENTRIES];
     int n = partition_parse(fs_part_read, NULL, parts, PART_MAX_ENTRIES);
     if (n < 0) return -1;
 
     for (int i = 0; i < n; i++) {
-        if (parts[i].type != 0x83) continue;   /* Linux 数据分区（含 GPT 映射） */
+        if (parts[i].type != 0x83) continue;
         if (parts[i].start_lba > 0xFFFFFFFFull) continue;
-        if (ext2_mount((uint32_t)parts[i].start_lba, &ext2_fs) == 0) return 0;
+        if (ext4_mount((uint32_t)parts[i].start_lba, &ext2_fs) == 0) return 0;
     }
     return -1;
 }
 
-/** 将文件表同步到磁盘（仅 HBFS 模式有效） */
+/** 尝试挂载 XFS 分区（扫描 MBR/GPT 中类型 0x83 的分区） */
+static int xfs_try_mount(void) {
+    static partition_entry_t parts[PART_MAX_ENTRIES];
+    int n = partition_parse(fs_part_read, NULL, parts, PART_MAX_ENTRIES);
+    if (n < 0) return -1;
+
+    for (int i = 0; i < n; i++) {
+        if (parts[i].type != 0x83) continue;
+        if (parts[i].start_lba > 0xFFFFFFFFull) continue;
+        if (xfs_mount((uint32_t)parts[i].start_lba, &xfs_fs) == 0) return 0;
+    }
+    return -1;
+}
+
 static int fs_sync_nolock(void) {
-    /* ext2：把"已同步"落成超级块的 EXT2_VALID_FS，断电后 e2fsck 才不会
-     * 把脏卷当成干净卷跳过检查。只读 ext4 在 ext2_sync 内部直接 no-op。 */
     if (fs_backend == FS_BACKEND_EXT2) return ext2_sync(&ext2_fs);
+    if (fs_backend == FS_BACKEND_XFS) return xfs_sync(&xfs_fs);
     if (fs_backend != FS_BACKEND_HBFS) return 0;
     return hbfs_sync_table();
 }
 
 int fs_is_readonly(void) {
     if (fs_backend == FS_BACKEND_EXT2) return ext2_fs.read_only;
+    if (fs_backend == FS_BACKEND_XFS) return xfs_fs.read_only;
     return 0;
 }
 
-/** 判断当前后端是否为磁盘文件系统 */
 int fs_is_disk(void) {
     return fs_backend == FS_BACKEND_HBFS || fs_backend == FS_BACKEND_EXT2 ||
-           fs_backend == FS_BACKEND_FAT32 || fs_backend == FS_BACKEND_EXFAT;
+           fs_backend == FS_BACKEND_XFS  || fs_backend == FS_BACKEND_FAT32 ||
+           fs_backend == FS_BACKEND_EXFAT;
 }
 
-/** 获取当前后端名称字符串 */
 const char *fs_backend_name(void) {
     static char name[16];
-    if (fs_backend == FS_BACKEND_EXT2) return "ext2";
+    if (fs_backend == FS_BACKEND_EXT2)
+        return (ext2_fs.feature_incompat & EXT2_INCOMPAT_EXTENTS) ? "ext4" : "ext2";
+    if (fs_backend == FS_BACKEND_XFS) return "xfs";
     if (fs_backend == FS_BACKEND_EXFAT) return "exfat";
     if (fs_backend == FS_BACKEND_FAT32) return "fat32";
     if (fs_backend != FS_BACKEND_HBFS) return "ramfs";
@@ -1990,6 +2400,10 @@ uint32_t fs_capacity_bytes(void) {
         uint64_t bytes = (uint64_t)ext2_fs.sb.s_blocks_count * ext2_fs.block_size;
         return bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)bytes;
     }
+    if (fs_backend == FS_BACKEND_XFS) {
+        uint64_t bytes = xfs_fs.dblocks * xfs_fs.block_size;
+        return bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)bytes;
+    }
     /* FAT32 后端的容量是分区实际大小，不是 ramfs 的 128×128KiB 模型上限
      * ——之前 diskmgr 在 63MiB 的 FAT32 分区上照样显示 16MiB。返回值是
      * uint32_t，超过 4GiB 的分区饱和到 0xFFFFFFFF。 */
@@ -2012,9 +2426,16 @@ uint32_t fs_used_bytes(void) {
         uint64_t used = total > free_b ? total - free_b : 0;
         return used > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)used;
     }
+    if (fs_backend == FS_BACKEND_XFS) {
+        uint64_t total = xfs_fs.dblocks * xfs_fs.block_size;
+        uint64_t free_b = xfs_fs.fdblocks * xfs_fs.block_size;
+        uint64_t used = total > free_b ? total - free_b : 0;
+        return used > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)used;
+    }
     uint32_t used = 0;
     for (uint32_t i = 0; i < fs_high_water; i++) {
-        if (fs.files[i].used) used += fs.files[i].size;
+        file_t *f = fs_file_at(i);
+        if (f && f->used) used += f->size;
     }
     return used;
 }
@@ -2040,34 +2461,55 @@ void fs_list(void) {
     }
 }
 
+static uint32_t fs_hash_bytes(const char *s, size_t len) {
+    uint32_t hash = 2166136261u;
+    for (size_t k = 0; k < len; k++)
+        hash = (hash ^ (unsigned char)s[k]) * 16777619u;
+    return hash;
+}
+
+static void fs_ensure_indexes_locked(void) {
+    if (fs_name_index_valid && fs_name_index_count == fs.file_count &&
+        fs_name_index_water == fs_high_water)
+        return;
+    memset(fs_name_index, 0, sizeof(fs_name_index));
+    memset(fs_dir_head, 0, sizeof(fs_dir_head));
+    for (uint32_t i = 0; i < fs_high_water; i++) {
+        file_t *f = fs_file_at(i);
+        if (!f || !f->used) continue;
+        uint32_t hash = 2166136261u;
+        const char *last_slash = NULL;
+        for (const char *p = f->name; *p; p++) {
+            if (*p == '/') last_slash = p;
+            hash = (hash ^ (unsigned char)*p) * 16777619u;
+        }
+        uint32_t bucket = hash & (FS_NAME_BUCKETS - 1);
+        while (fs_name_index[bucket]) bucket = (bucket + 1) & (FS_NAME_BUCKETS - 1);
+        fs_name_index[bucket] = i + 1;
+
+        size_t plen = last_slash ? (size_t)(last_slash - f->name) : 0u;
+        uint32_t pb = fs_hash_bytes(f->name, plen) & (FS_DIR_BUCKETS - 1);
+        fs_dir_next[i] = fs_dir_head[pb];
+        fs_dir_head[pb] = i + 1;
+    }
+    fs_name_index_count = fs.file_count;
+    fs_name_index_water = fs_high_water;
+    fs_name_index_valid = 1;
+}
+
 // 查找文件
 file_t *fs_find_file(const char *name) {
     char norm[MAX_FILENAME];
     if (!normalize_path(name, norm)) return NULL;
     vfs_fs_lock();
-    if (!fs_name_index_valid || fs_name_index_count != fs.file_count ||
-        fs_name_index_water != fs_high_water) {
-        memset(fs_name_index, 0, sizeof(fs_name_index));
-        for (uint32_t i = 0; i < fs_high_water; i++) {
-            if (!fs.files[i].used) continue;
-            uint32_t hash = 2166136261u;
-            for (const unsigned char *p = (const unsigned char *)fs.files[i].name; *p; p++)
-                hash = (hash ^ *p) * 16777619u;
-            uint32_t bucket = hash & (FS_NAME_BUCKETS - 1);
-            while (fs_name_index[bucket]) bucket = (bucket + 1) & (FS_NAME_BUCKETS - 1);
-            fs_name_index[bucket] = i + 1;
-        }
-        fs_name_index_count = fs.file_count;
-        fs_name_index_water = fs_high_water;
-        fs_name_index_valid = 1;
-    }
+    fs_ensure_indexes_locked();
     uint32_t hash = 2166136261u;
     for (const unsigned char *p = (const unsigned char *)norm; *p; p++)
         hash = (hash ^ *p) * 16777619u;
     uint32_t bucket = hash & (FS_NAME_BUCKETS - 1);
     while (fs_name_index[bucket]) {
-        file_t *file = &fs.files[fs_name_index[bucket] - 1];
-        if (file->used && strcmp(file->name, norm) == 0) {
+        file_t *file = fs_file_at(fs_name_index[bucket] - 1);
+        if (file && file->used && strcmp(file->name, norm) == 0) {
             vfs_fs_unlock();
             return file;
         }
@@ -2163,6 +2605,28 @@ static file_t *fs_create_file_nolock(const char *name) {
         return NULL;
     }
 
+    if (fs_backend == FS_BACKEND_XFS) {
+        char basename[MAX_FILENAME];
+        uint64_t parent = xfs_resolve_parent(norm, basename);
+        if (!parent) return NULL;
+        int64_t ino = xfs_create_file(&xfs_fs, parent, basename, XFS_FT_REG_FILE);
+        if (ino < 0) return NULL;
+        file_t *f = fs_claim_slot(0);
+        if (f) {
+            strcpy(f->name, norm); strcpy(f->node.name, norm);
+            f->size = 0; f->capacity = RAMFS_MAX_FILE_SIZE; f->data = NULL;
+            f->node.type = VFS_NODE_FILE; f->node.size = 0;
+            f->node.capacity = RAMFS_MAX_FILE_SIZE; f->node.private_data = f;
+            f->node.ops = &xfs_ops;
+            f->disk_slot = (uint32_t)ino; f->fs_ino = (uint64_t)ino;
+            f->used = 1; f->type = 0;
+            f->node.uid = 0; f->node.gid = 0; f->node.mode = S_IFREG | 0644;
+            fs.file_count++;
+            return f;
+        }
+        return NULL;
+    }
+
     if (fs_backend == FS_BACKEND_EXT2) {
         char basename[MAX_FILENAME];
         uint32_t parent = ext2_resolve_parent(norm, basename);
@@ -2233,11 +2697,11 @@ static file_t *fs_create_file_nolock(const char *name) {
     {
         file_t *f = fs_claim_slot(fs_backend == FS_BACKEND_HBFS ? 0 : RAMFS_MAX_FILES);
         if (f) {
-            uint32_t slot = (uint32_t)(f - fs.files);
+            uint32_t slot = f->disk_slot;
             strcpy(f->name, norm);
             f->size = 0;
             f->capacity = RAMFS_MAX_FILE_SIZE;
-            f->data = (fs_backend == FS_BACKEND_HBFS) ? NULL : ramfs_storage[slot];
+            f->data = NULL;
             f->node.type = VFS_NODE_FILE;
             f->node.size = 0;
             f->node.capacity = RAMFS_MAX_FILE_SIZE;
@@ -2262,9 +2726,6 @@ static file_t *fs_create_file_nolock(const char *name) {
     return NULL;
 }
 
-/** 创建轻量符号链接。链接目标直接存放在文件槽的数据区，不新增 inode
- * 或动态分配；HBFS 会连同 type=2 一次同步。ext2/FAT32 需要各自的真实
- * inode/目录项实现，因此在对应后端明确拒绝，避免伪装成普通文件。 */
 static file_t *fs_create_symlink_nolock(const char *name, const char *target) {
     if (!name || !target || !target[0]) return NULL;
     size_t length = strlen(target);
@@ -2272,6 +2733,28 @@ static file_t *fs_create_symlink_nolock(const char *name, const char *target) {
     if (fs_backend == FS_BACKEND_FAT32)
         return NULL;
     if (fs_find_file(name)) return NULL;
+
+    if (fs_backend == FS_BACKEND_XFS) {
+        char norm[MAX_FILENAME], basename[MAX_FILENAME];
+        if (!normalize_path(name, norm) || fs_find_file(norm)) return NULL;
+        uint64_t parent = xfs_resolve_parent(norm, basename);
+        if (!parent) return NULL;
+        int64_t ino = xfs_symlink(&xfs_fs, parent, basename, target);
+        if (ino < 0) return NULL;
+        file_t *f = fs_claim_slot(0);
+        if (f) {
+            strcpy(f->name, norm); strcpy(f->node.name, norm);
+            f->size = (uint32_t)length; f->capacity = (uint32_t)length; f->data = NULL;
+            f->disk_slot = (uint32_t)ino; f->fs_ino = (uint64_t)ino;
+            f->used = 1; f->type = 2;
+            f->node.type = VFS_NODE_SYMLINK; f->node.size = (uint32_t)length;
+            f->node.capacity = (uint32_t)length; f->node.private_data = f;
+            f->node.ops = &xfs_ops; f->node.mode = S_IFLNK | 0777;
+            fs.file_count++;
+            return f;
+        }
+        return NULL;
+    }
 
     /* ext2 走真实 inode：S_IFLNK + 目录项 file_type=7，否则重新挂载后
      * 链接会变成"内容为目标路径的普通文件"。 */
@@ -2349,6 +2832,26 @@ static const char *ext2_errno_text(int err) {
 static int fs_delete_file_nolock(const char *name) {
     file_t *f = fs_find_file(name);
     if (!f) return -1;
+#ifndef HBOS_HOST_TEST
+    {
+        extern void linux_compat_shm_invalidate(struct vfs_node *node);
+        linux_compat_shm_invalidate(&f->node);
+    }
+#endif
+    if (fs_backend == FS_BACKEND_XFS) {
+        char basename[MAX_FILENAME];
+        uint64_t parent = xfs_resolve_parent(f->name, basename);
+        if (!parent) return -1;
+        int ret = xfs_unlink(&xfs_fs, parent, basename);
+        if (ret == 0) {
+            f->used = 0;
+            f->name[0] = '\0';
+            f->node.name[0] = '\0';
+            f->node.size = 0;
+            if (fs.file_count > 0) fs.file_count--;
+        }
+        return ret;
+    }
     if (fs_backend == FS_BACKEND_EXT2) {
         char basename[MAX_FILENAME];
         uint32_t parent = ext2_resolve_parent(f->name, basename);
@@ -2376,6 +2879,7 @@ static int fs_delete_file_nolock(const char *name) {
         }
         return ret;
     }
+    if (fs_backend == FS_BACKEND_RAM) ramfs_free_data(f);
     f->used = 0;
     f->name[0] = '\0';
     f->size = 0;
@@ -2485,9 +2989,29 @@ static int fs_rename_file_nolock(const char *old_name, const char *new_name) {
     if (!f) return fs_fail("源文件不存在");
     fs_name_index_valid = 0;
 
+    if (fs_backend == FS_BACKEND_XFS) {
+        char old_base[MAX_FILENAME], new_base[MAX_FILENAME];
+        uint64_t old_parent = xfs_resolve_parent(old_norm, old_base);
+        uint64_t new_parent = xfs_resolve_parent(new_norm, new_base);
+        if (!old_parent || !new_parent) return fs_fail("父目录不存在");
+        int r = xfs_rename(&xfs_fs, old_parent, old_base, new_parent, new_base, 0);
+        if (r < 0) return fs_fail("XFS 重命名失败");
+        size_t old_length = strlen(old_norm), new_length = strlen(new_norm);
+        for (uint32_t i = 0; i < fs_high_water; i++) {
+            file_t *entry = fs_file_at(i);
+            if (!entry || !entry->used || !fs_path_in_tree(entry->name, old_norm)) continue;
+            const char *suffix = entry->name + old_length;
+            if (new_length + strlen(suffix) >= MAX_FILENAME) return fs_fail("重命名后的后代路径过长");
+            char updated[MAX_FILENAME];
+            strcpy(updated, new_norm); strcat(updated, suffix);
+            strcpy(entry->name, updated); strcpy(entry->node.name, updated);
+        }
+        fs_error = "ok";
+        return 0;
+    }
+
     if (fs_backend == FS_BACKEND_EXT2) {
-        /* ext2 支持真正的 rename：改目录项即可，不必 copy+delete
-         * （后者会换 inode 号、丢权限，且目录根本无法 copy）。 */
+        /* ext2 支持真正的 rename：改目录项即可，不必 copy+delete */
         char old_base[MAX_FILENAME], new_base[MAX_FILENAME];
         uint32_t old_parent = ext2_resolve_parent(old_norm, old_base);
         uint32_t new_parent = ext2_resolve_parent(new_norm, new_base);
@@ -2496,13 +3020,11 @@ static int fs_rename_file_nolock(const char *old_name, const char *new_name) {
                             new_base, 0);
         if (r < 0) return fs_fail(ext2_errno_text(r));
 
-        /* 内存表同步：文件只改一项；目录要改整棵子树的名字前缀，
-         * 否则 fs_find_file 再也找不到 /dir/file。 */
         size_t old_length = strlen(old_norm);
         size_t new_length = strlen(new_norm);
         for (uint32_t i = 0; i < fs_high_water; i++) {
-            file_t *entry = &fs.files[i];
-            if (!entry->used) continue;
+            file_t *entry = fs_file_at(i);
+            if (!entry || !entry->used) continue;
             if (!fs_path_in_tree(entry->name, old_norm)) continue;
             const char *suffix = entry->name + old_length;
             if (new_length + strlen(suffix) >= MAX_FILENAME)
@@ -2532,23 +3054,36 @@ static int fs_rename_file_nolock(const char *old_name, const char *new_name) {
         if (fs_path_in_tree(new_norm, old_norm))
             return fs_fail("不能把目录移动到自身内部");
 
-        /* 目录改名的祖先追踪表：用固定上限而不是 MAX_FILES（那是运行期
-         * 容量，不能拿来定静态数组）。超过这个规模就拒绝目录改名 ——
-         * 系统里没有任何路径会去改一个上万项目录的名字。 */
         enum { FS_RENAME_MAX_ENTRIES = 16384 };
-        static uint8_t moved[FS_RENAME_MAX_ENTRIES];
-        static char previous[FS_RENAME_MAX_ENTRIES][MAX_FILENAME];
-        if (fs.file_count > FS_RENAME_MAX_ENTRIES)
+        if (fs_high_water > FS_RENAME_MAX_ENTRIES)
             return fs_fail("文件表过大，暂不支持目录改名");
-        memset(moved, 0, sizeof(moved));
+        uint32_t limit = fs_high_water ? fs_high_water : 1u;
+#ifdef HBOS_HOST_TEST
+        uint8_t *moved = (uint8_t *)calloc(limit, 1u + MAX_FILENAME);
+#else
+        size_t scratch_bytes = (size_t)limit * (1u + MAX_FILENAME);
+        size_t scratch_pages = (scratch_bytes + 4095u) / 4096u;
+        uint64_t scratch_phys = pmm_alloc_blocks(scratch_pages);
+        uint8_t *moved = (uint8_t *)(uintptr_t)scratch_phys;
+        if (moved) memset(moved, 0, limit);
+#endif
+        if (!moved) return fs_fail("重命名临时内存不足");
+        char (*previous)[MAX_FILENAME] = (char (*)[MAX_FILENAME])(moved + limit);
+
         size_t max_name_cap = (fs_backend == FS_BACKEND_HBFS) ? HBFS_NAME_MAX : MAX_FILENAME;
         for (uint32_t i = 0; i < fs_high_water; i++) {
-            file_t *entry = &fs.files[i];
-            if (!entry->used || !fs_path_in_tree(entry->name, old_norm))
+            file_t *entry = fs_file_at(i);
+            if (!entry || !entry->used || !fs_path_in_tree(entry->name, old_norm))
                 continue;
             const char *suffix = entry->name + old_length;
-            if (new_length + strlen(suffix) >= max_name_cap)
+            if (new_length + strlen(suffix) >= max_name_cap) {
+#ifdef HBOS_HOST_TEST
+                free(moved);
+#else
+                pmm_free_blocks(scratch_phys, scratch_pages);
+#endif
                 return fs_fail("重命名后的后代路径过长");
+            }
             moved[i] = 1;
             strcpy(previous[i], entry->name);
         }
@@ -2560,36 +3095,53 @@ static int fs_rename_file_nolock(const char *old_name, const char *new_name) {
             strcpy(candidate, new_norm);
             strcat(candidate, suffix);
             for (uint32_t j = 0; j < fs_high_water; j++) {
-                if (!fs.files[j].used || moved[j]) continue;
-                if (strcmp(fs.files[j].name, candidate) == 0)
+                file_t *fj = fs_file_at(j);
+                if (!fj || !fj->used || moved[j]) continue;
+                if (strcmp(fj->name, candidate) == 0) {
+#ifdef HBOS_HOST_TEST
+                    free(moved);
+#else
+                    pmm_free_blocks(scratch_phys, scratch_pages);
+#endif
                     return fs_fail("重命名后的后代路径冲突");
+                }
             }
         }
 
         for (uint32_t i = 0; i < fs_high_water; i++) {
             if (!moved[i]) continue;
+            file_t *fi = fs_file_at(i);
             const char *suffix = previous[i] + old_length;
-            strcpy(fs.files[i].name, new_norm);
-            strcat(fs.files[i].name, suffix);
-            strcpy(fs.files[i].node.name, fs.files[i].name);
+            strcpy(fi->name, new_norm);
+            strcat(fi->name, suffix);
+            strcpy(fi->node.name, fi->name);
             if (fs_backend == FS_BACKEND_HBFS) {
-                strncpy(hbfs_table[fs.files[i].disk_slot].name,
-                        fs.files[i].name, HBFS_NAME_MAX - 1);
-                hbfs_table[fs.files[i].disk_slot].name[HBFS_NAME_MAX - 1] = '\0';
+                strncpy(hbfs_table[fi->disk_slot].name, fi->name, HBFS_NAME_MAX - 1);
+                hbfs_table[fi->disk_slot].name[HBFS_NAME_MAX - 1] = '\0';
             }
         }
         if (fs_backend == FS_BACKEND_HBFS && hbfs_sync_table() < 0) {
             for (uint32_t i = 0; i < fs_high_water; i++) {
                 if (!moved[i]) continue;
-                strcpy(fs.files[i].name, previous[i]);
-                strcpy(fs.files[i].node.name, previous[i]);
-                strncpy(hbfs_table[fs.files[i].disk_slot].name,
-                        previous[i], HBFS_NAME_MAX - 1);
-                hbfs_table[fs.files[i].disk_slot].name[HBFS_NAME_MAX - 1] = '\0';
+                file_t *fi = fs_file_at(i);
+                strcpy(fi->name, previous[i]);
+                strcpy(fi->node.name, previous[i]);
+                strncpy(hbfs_table[fi->disk_slot].name, previous[i], HBFS_NAME_MAX - 1);
+                hbfs_table[fi->disk_slot].name[HBFS_NAME_MAX - 1] = '\0';
             }
             (void)hbfs_sync_table();
+#ifdef HBOS_HOST_TEST
+            free(moved);
+#else
+            pmm_free_blocks(scratch_phys, scratch_pages);
+#endif
             return fs_fail("同步目录重命名失败");
         }
+#ifdef HBOS_HOST_TEST
+        free(moved);
+#else
+        pmm_free_blocks(scratch_phys, scratch_pages);
+#endif
         fs_error = "ok";
         return 0;
     }
@@ -2606,12 +3158,16 @@ static int fs_rename_file_nolock(const char *old_name, const char *new_name) {
 /** 截断文件，将大小清零 */
 static int fs_truncate_file_nolock(file_t *f) {
     if (!f || !f->used) return -1;
+    if (fs_backend == FS_BACKEND_XFS) {
+        return xfs_vfs_truncate(&f->node, 0);
+    }
     if (fs_backend == FS_BACKEND_EXT2) {
         return ext2_vfs_truncate(&f->node, 0);
     }
     if (fs_backend == FS_BACKEND_FAT32) {
         return fat32_vfs_truncate(&f->node, 0);
     }
+    if (fs_backend == FS_BACKEND_RAM) ramfs_free_data(f);
     f->size = 0;
     f->node.size = 0;
     if (fs_backend == FS_BACKEND_HBFS) return hbfs_update_entry(f);
@@ -2622,12 +3178,14 @@ static int fs_truncate_file_nolock(file_t *f) {
 static uint32_t fs_read_file_data_nolock(file_t *f, uint32_t offset, void *buf, uint32_t count) {
     if (fs_backend == FS_BACKEND_HBFS)
         return hbfs_read_data(f, offset, buf, count);
+    if (fs_backend == FS_BACKEND_XFS)
+        return (uint32_t)xfs_vfs_read(&f->node, offset, buf, count);
     if (fs_backend == FS_BACKEND_EXT2)
         return (uint32_t)ext2_vfs_read(&f->node, offset, buf, count);
     if (fs_backend == FS_BACKEND_FAT32)
         return (uint32_t)fat32_vfs_read(&f->node, offset, buf, count);
     if (!f || !f->used || !buf) return 0;
-    if (offset >= f->size) return 0;
+    if (offset >= f->size || !f->data) return 0;
     uint32_t available = f->size - offset;
     if (count > available) count = available;
     memcpy(buf, f->data + offset, count);
@@ -2638,14 +3196,17 @@ static uint32_t fs_read_file_data_nolock(file_t *f, uint32_t offset, void *buf, 
 static int fs_write_file_data_nolock(file_t *f, uint32_t offset, const void *buf, uint32_t count) {
     if (fs_backend == FS_BACKEND_HBFS)
         return hbfs_write_data(f, offset, buf, count);
+    if (fs_backend == FS_BACKEND_XFS)
+        return xfs_vfs_write(&f->node, offset, buf, count);
     if (fs_backend == FS_BACKEND_EXT2)
         return ext2_vfs_write(&f->node, offset, buf, count);
     if (fs_backend == FS_BACKEND_FAT32)
         return fat32_vfs_write(&f->node, offset, buf, count);
     if (!f || !f->used || (!buf && count)) return -1;
     if (offset > f->capacity || count > f->capacity - offset) return -1;
-    memcpy(f->data + offset, buf, count);
     uint32_t end = offset + count;
+    if (ramfs_ensure_capacity(f, end) != 0) return -1;
+    if (count > 0) memcpy(f->data + offset, buf, count);
     if (end > f->size) {
         f->size = end;
         f->node.size = end;
@@ -2658,12 +3219,26 @@ uint32_t fs_get_count(void) {
     return fs.file_count;
 }
 
+uint32_t fs_count_symlinks(void) {
+    uint32_t syms = 0;
+    for (uint32_t i = 0; i < fs_high_water; i++) {
+        file_t *f = fs_file_at(i);
+        if (f && f->used && f->type == 2) syms++;
+    }
+    return syms;
+}
+
 /** 按索引获取文件（跳过未使用的槽位） */
 file_t *fs_get_file(uint32_t index) {
+    if (fs.file_count == fs_high_water) {
+        file_t *f = fs_file_at(index);
+        return (f && f->used) ? f : NULL;
+    }
     uint32_t seen = 0;
     for (uint32_t i = 0; i < fs_high_water; i++) {
-        if (!fs.files[i].used) continue;
-        if (seen == index) return &fs.files[i];
+        file_t *f = fs_file_at(i);
+        if (!f || !f->used) continue;
+        if (seen == index) return f;
         seen++;
     }
     return NULL;
@@ -2721,6 +3296,28 @@ static int fs_mkdir_nolock(const char *name) {
     if (!normalize_path(name, norm)) return -1;
     file_t *existing = fs_find_file(norm);
     if (existing) return -1;
+
+    if (fs_backend == FS_BACKEND_XFS) {
+        char basename[MAX_FILENAME];
+        uint64_t parent = xfs_resolve_parent(norm, basename);
+        if (!parent) return -ENOENT;
+        int ino = xfs_mkdir(&xfs_fs, parent, basename);
+        if (ino < 0) return ino;
+        file_t *f = fs_claim_slot(0);
+        if (f) {
+            strcpy(f->name, norm); strcpy(f->node.name, norm);
+            f->size = 0; f->capacity = 0; f->data = NULL;
+            f->node.type = VFS_NODE_DIR; f->node.size = 0;
+            f->node.capacity = 0; f->node.private_data = f;
+            f->node.ops = &xfs_ops;
+            f->disk_slot = (uint32_t)ino; f->fs_ino = (uint64_t)ino;
+            f->used = 1; f->type = 1;
+            f->node.uid = 0; f->node.gid = 0; f->node.mode = S_IFDIR | 0755;
+            fs.file_count++;
+            return 0;
+        }
+        return -1;
+    }
 
     if (fs_backend == FS_BACKEND_EXT2) {
         char basename[MAX_FILENAME];
@@ -2788,7 +3385,7 @@ static int fs_mkdir_nolock(const char *name) {
     {
         file_t *f = fs_claim_slot(0);
         if (f) {
-            uint32_t slot = (uint32_t)(f - fs.files);
+            uint32_t slot = f->disk_slot;
             strcpy(f->name, norm);
             f->size = 0;
             f->capacity = 0;
@@ -2822,12 +3419,24 @@ static int fs_rmdir_nolock(const char *name) {
     if (!f || f->type != 1) return -1;
 
     for (uint32_t i = 0; i < fs_high_water; i++) {
-        if (!fs.files[i].used) continue;
-        if (&fs.files[i] == f) continue;
+        file_t *entry = fs_file_at(i);
+        if (!entry || !entry->used) continue;
+        if (entry == f) continue;
         size_t dlen = strlen(f->name);
-        if (strncmp(fs.files[i].name, f->name, dlen) == 0 &&
-            fs.files[i].name[dlen] == '/')
+        if (strncmp(entry->name, f->name, dlen) == 0 &&
+            entry->name[dlen] == '/')
             return -ENOTEMPTY;
+    }
+
+    if (fs_backend == FS_BACKEND_XFS) {
+        char basename[MAX_FILENAME];
+        uint64_t parent = xfs_resolve_parent(f->name, basename);
+        if (!parent) return -1;
+        int ret = xfs_rmdir(&xfs_fs, parent, basename);
+        if (ret < 0) return ret;
+        f->used = 0; f->name[0] = '\0'; f->node.name[0] = '\0'; f->node.size = 0;
+        if (fs.file_count > 0) fs.file_count--;
+        return 0;
     }
 
     if (fs_backend == FS_BACKEND_EXT2) {
@@ -2845,9 +3454,6 @@ static int fs_rmdir_nolock(const char *name) {
     }
 
     if (fs_backend == FS_BACKEND_FAT32) {
-        /* fs_delete_file()/fat32_delete_file() 明确拒绝目录属性（那是给
-         * 删普通文件用的保护），rmdir 必须走专门的 fat32_rmdir()，否则
-         * 对 FAT32 盘 rmdir 永远失败。 */
         char basename[MAX_FILENAME];
         uint32_t parent = fat32_resolve_parent(f->name, basename);
         if (!parent || fat32_rmdir(&fat32_fs, parent, basename) < 0) return -1;
@@ -2862,14 +3468,21 @@ static int fs_rmdir_nolock(const char *name) {
     return fs_delete_file(name);
 }
 
-static uint32_t fs_readdir_skip;
+static uint32_t fs_readdir_cursor;
+static uint32_t fs_readdir_bucket;
+static int fs_readdir_cursor_init;
 
 int fs_opendir(const char *name) {
     char norm[MAX_FILENAME];
     if (!normalize_path(name, norm)) return -1;
     file_t *f = fs_find_file(norm);
     if (!f || f->type != 1) return -1;
-    fs_readdir_skip = 0;
+    vfs_fs_lock();
+    fs_ensure_indexes_locked();
+    fs_readdir_bucket = fs_hash_bytes(norm, strlen(norm)) & (FS_DIR_BUCKETS - 1);
+    fs_readdir_cursor = fs_dir_head[fs_readdir_bucket];
+    fs_readdir_cursor_init = 1;
+    vfs_fs_unlock();
     return 0;
 }
 
@@ -2883,10 +3496,21 @@ int fs_readdir(const char *name, char *out_name, uint32_t *out_type) {
     }
 
     size_t dlen = strlen(dir_name);
+    vfs_fs_lock();
+    fs_ensure_indexes_locked();
+    uint32_t pb = fs_hash_bytes(dir_name, dlen) & (FS_DIR_BUCKETS - 1);
+    if (!fs_readdir_cursor_init || fs_readdir_bucket != pb) {
+        fs_readdir_bucket = pb;
+        fs_readdir_cursor = fs_dir_head[pb];
+        fs_readdir_cursor_init = 1;
+    }
 
-    for (uint32_t i = fs_readdir_skip; i < MAX_FILES; i++) {
-        if (!fs.files[i].used) continue;
-        const char *fname = fs.files[i].name;
+    while (fs_readdir_cursor) {
+        uint32_t idx = fs_readdir_cursor - 1;
+        fs_readdir_cursor = fs_dir_next[idx];
+        file_t *fi = fs_file_at(idx);
+        if (!fi || !fi->used) continue;
+        const char *fname = fi->name;
 
         if (dlen > 0) {
             if (strncmp(fname, dir_name, dlen) != 0 || fname[dlen] != '/')
@@ -2898,17 +3522,19 @@ int fs_readdir(const char *name, char *out_name, uint32_t *out_type) {
 
         strncpy(out_name, fname, VFS_MAX_NAME);
         out_name[VFS_MAX_NAME - 1] = '\0';
-        *out_type = fs.files[i].type;
-        fs_readdir_skip = i + 1;
+        *out_type = fi->type;
+        vfs_fs_unlock();
         return 0;
     }
 
+    vfs_fs_unlock();
     return -1;
 }
 
 int fs_closedir(const char *name) {
     (void)name;
-    fs_readdir_skip = 0;
+    fs_readdir_cursor = 0;
+    fs_readdir_cursor_init = 0;
     return 0;
 }
 

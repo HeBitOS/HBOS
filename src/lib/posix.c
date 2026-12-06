@@ -55,6 +55,8 @@ static fd_entry_t *fds_of(int fd) {
     return &fds[fd];
 }
 
+static uint32_t g_next_open_id = 1U;
+
 static int fd_alloc(vfs_node_t *node, int flags, const char *path) {
     fd_entry_t *fds = fd_table();
     if (!fds) return set_errno(EBADF);
@@ -65,6 +67,7 @@ static int fd_alloc(vfs_node_t *node, int flags, const char *path) {
         fds[fd].flags = flags;
         fds[fd].offset = (flags & O_APPEND) ? node->size : 0;
         fds[fd].type = FD_FILE;
+        fds[fd].open_id = __atomic_add_fetch(&g_next_open_id, 1U, __ATOMIC_RELAXED);
         fds[fd].pipe = NULL;
         if (path) {
             strncpy(fds[fd].path, path, sizeof(fds[fd].path) - 1);
@@ -118,7 +121,7 @@ static int vfs_check_access(vfs_node_t *node, int want_read,
 static int vfs_path_access(const char *full, int want_read,
                            int want_write, int want_exec, int follow) {
     vfs_node_t *node = follow ? vfs_lookup(full) : vfs_lookup_nofollow(full);
-    if (!node) return ENOENT;
+    if (!node) return set_errno(ENOENT);
     int error = vfs_check_access(node, want_read, want_write, want_exec);
     return error ? set_errno(error) : 0;
 }
@@ -187,29 +190,80 @@ static fd_entry_t *fd_get_redirectable(int fd) {
     return &fds[fd];
 }
 
+static ssize_t posix_pipe_write_ring(pipe_t *p, int flags, const void *buf,
+                                     size_t count) {
+    extern void linux_compat_epoll_notify(void);
+    uint32_t written = 0;
+    while (written < count) {
+        uint32_t avail = PIPE_BUF_SIZE - p->count;
+        if (avail == 0) {
+            if (flags & O_NONBLOCK)
+                return written ? (ssize_t)written : set_errno(EAGAIN);
+            task_yield();
+            continue;
+        }
+        uint32_t chunk = (uint32_t)(count - written);
+        if (chunk > avail) chunk = avail;
+        uint32_t first = PIPE_BUF_SIZE - p->write_pos;
+        if (first > chunk) first = chunk;
+        const uint8_t *src = (const uint8_t *)buf + written;
+        memcpy(p->buf + p->write_pos, src, first);
+        if (chunk > first)
+            memcpy(p->buf, src + first, chunk - first);
+        p->write_pos = (p->write_pos + chunk) & (PIPE_BUF_SIZE - 1U);
+        p->count += chunk;
+        written += chunk;
+    }
+    if (written) {
+        __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+        linux_compat_epoll_notify();
+    }
+    return (ssize_t)written;
+}
+
+static ssize_t posix_pipe_read_ring(pipe_t *p, int flags, void *buf,
+                                    size_t count, int check_sig) {
+    extern void linux_compat_epoll_notify(void);
+    uint32_t got = 0;
+    while (got < count) {
+        if (p->count == 0) {
+            if (got || !posix_pipe_write_end_open(p)) break;
+            if (flags & O_NONBLOCK)
+                return set_errno(EAGAIN);
+            if (check_sig && task_has_pending_signal())
+                return set_errno(EINTR);
+            task_yield();
+            continue;
+        }
+        int was_full = (p->count >= PIPE_BUF_SIZE);
+        uint32_t chunk = (uint32_t)(count - got);
+        if (chunk > p->count) chunk = p->count;
+        uint32_t first = PIPE_BUF_SIZE - p->read_pos;
+        if (first > chunk) first = chunk;
+        uint8_t *dst = (uint8_t *)buf + got;
+        memcpy(dst, p->buf + p->read_pos, first);
+        if (chunk > first)
+            memcpy(dst + first, p->buf, chunk - first);
+        p->read_pos = (p->read_pos + chunk) & (PIPE_BUF_SIZE - 1U);
+        p->count -= chunk;
+        got += chunk;
+        if (was_full && chunk) linux_compat_epoll_notify();
+        if (p->count == 0) break;
+    }
+    if (got) {
+        __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&p->out_seq, 1, __ATOMIC_RELEASE);
+    }
+    return (ssize_t)got;
+}
+
 ssize_t write(int fd, const void *buf, size_t count) {
     if (!buf && count) return set_errno(EFAULT);
     if (fd == STDOUT_FILENO || fd == STDERR_FILENO) {
         fd_entry_t *redir = fd_get_redirectable(fd);
         if (redir) {
-            if (redir->type == FD_PIPE && redir->pipe) {
-                pipe_t *p = redir->pipe;
-                uint32_t written = 0;
-                while (written < count) {
-                    if (p->count >= PIPE_BUF_SIZE) {
-                        if (redir->flags & O_NONBLOCK)
-                            return written ? (ssize_t)written : set_errno(EAGAIN);
-                        task_yield();
-                        continue;
-                    }
-                    p->buf[p->write_pos] = ((const uint8_t *)buf)[written];
-                    p->write_pos = (p->write_pos + 1) % PIPE_BUF_SIZE;
-                    p->count++;
-                    written++;
-                }
-                if (written) __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
-                return (ssize_t)written;
-            }
+            if (redir->type == FD_PIPE && redir->pipe)
+                return posix_pipe_write_ring(redir->pipe, redir->flags, buf, count);
             /* 同 read()：终端设备绕开 vfs_write 的全局锁。
              * fd 1 被 dup2 到 pty slave 后，bash 每打印一个提示符都走这里；
              * 而 s2m 缓冲满了会在 ld_out 里 task_yield 等 Konsole 取走，
@@ -239,24 +293,8 @@ ssize_t write(int fd, const void *buf, size_t count) {
     fd_entry_t *ent = fd_get(fd);
     if (!ent) return set_errno(EBADF);
 
-    if (ent->type == FD_PIPE && ent->pipe) {
-        pipe_t *p = ent->pipe;
-        uint32_t written = 0;
-        while (written < count) {
-            if (p->count >= PIPE_BUF_SIZE) {
-                if (ent->flags & O_NONBLOCK)
-                    return written ? (ssize_t)written : set_errno(EAGAIN);
-                task_yield();
-                continue;
-            }
-            p->buf[p->write_pos] = ((const uint8_t *)buf)[written];
-            p->write_pos = (p->write_pos + 1) % PIPE_BUF_SIZE;
-            p->count++;
-            written++;
-        }
-        if (written) __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
-        return (ssize_t)written;
-    }
+    if (ent->type == FD_PIPE && ent->pipe)
+        return posix_pipe_write_ring(ent->pipe, ent->flags, buf, count);
 
     if ((ent->flags & O_ACCMODE) == O_RDONLY) return set_errno(EBADF);
 
@@ -286,29 +324,8 @@ ssize_t read(int fd, void *buf, size_t count) {
     if (fd == STDIN_FILENO) {
         fd_entry_t *redir = fd_get_redirectable(fd);
         if (redir) {
-            if (redir->type == FD_PIPE && redir->pipe) {
-                pipe_t *p = redir->pipe;
-                uint32_t got = 0;
-                while (got < count) {
-                    if (p->count == 0) {
-                        if (!posix_pipe_write_end_open(p)) break;
-                        if (redir->flags & O_NONBLOCK)
-                            return got ? (ssize_t)got : set_errno(EAGAIN);
-                        task_yield();
-                        continue;
-                    }
-                    ((uint8_t *)buf)[got] = p->buf[p->read_pos];
-                    p->read_pos = (p->read_pos + 1) % PIPE_BUF_SIZE;
-                    p->count--;
-                    got++;
-                    if (p->count == 0) break;
-                }
-                if (got) {
-                    __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
-                    __atomic_fetch_add(&p->out_seq, 1, __ATOMIC_RELEASE);
-                }
-                return (ssize_t)got;
-            }
+            if (redir->type == FD_PIPE && redir->pipe)
+                return posix_pipe_read_ring(redir->pipe, redir->flags, buf, count, 0);
             /* 终端设备必须绕开 vfs_read —— 见本函数后面那段长注释。
              * 这一支是交互式 bash 真正走的路：fd 0 被 dup2 到 pty slave
              * 之后，bash 就在这里阻塞等一整行输入，而 vfs_read 会把**全局**
@@ -342,31 +359,8 @@ ssize_t read(int fd, void *buf, size_t count) {
     fd_entry_t *ent = fd_get(fd);
     if (!ent) return set_errno(EBADF);
 
-    if (ent->type == FD_PIPE && ent->pipe) {
-        pipe_t *p = ent->pipe;
-        uint32_t got = 0;
-        while (got < count) {
-            if (p->count == 0) {
-                if (!posix_pipe_write_end_open(p)) break;
-                if (ent->flags & O_NONBLOCK)
-                    return got ? (ssize_t)got : set_errno(EAGAIN);
-                if (task_has_pending_signal())
-                    return got ? (ssize_t)got : set_errno(EINTR);
-                task_yield();
-                continue;
-            }
-            ((uint8_t *)buf)[got] = p->buf[p->read_pos];
-            p->read_pos = (p->read_pos + 1) % PIPE_BUF_SIZE;
-            p->count--;
-            got++;
-            if (p->count == 0) break;
-        }
-        if (got) {
-            __atomic_fetch_add(&p->in_seq, 1, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&p->out_seq, 1, __ATOMIC_RELEASE);
-        }
-        return (ssize_t)got;
-    }
+    if (ent->type == FD_PIPE && ent->pipe)
+        return posix_pipe_read_ring(ent->pipe, ent->flags, buf, count, 1);
 
     if ((ent->flags & O_ACCMODE) == O_WRONLY) return set_errno(EBADF);
 
@@ -544,7 +538,8 @@ int open(const char *path, int flags, ...) {
      * 期望 /dev/null 是 O_RDWR，但 fd 表里记的是 O_RDONLY。要判"是
      * Chromium 只读开的"还是"HBOS 把 O_RDWR 丢了"，必须看请求侧的原始
      * flags —— 请求与记账同时打在一行，一眼可判。 */
-    if (g_devnull_dbg > 0 && strcmp(full, "/dev/null") == 0) {
+    extern int linux_debug_syscall_dump;
+    if (linux_debug_syscall_dump && g_devnull_dbg > 0 && strcmp(full, "/dev/null") == 0) {
         g_devnull_dbg--;
         fd_entry_t *e = fds_of(opened);
         console_puts("[DEVNULL] fd=");
@@ -609,6 +604,7 @@ int fstat(int fd, struct stat *st) {
     fd_entry_t *ent = fd_get(fd);
     if (!ent) return set_errno(EBADF);
     st->st_dev = 1;
+    st->st_rdev = (dev_t)ent->node->rdev;
     st->st_ino = (ino_t)(((uintptr_t)ent->node >> 4) | 1U);
     st->st_mode = ent->node->mode;
     st->st_uid = ent->node->uid;
@@ -628,6 +624,7 @@ int stat(const char *path, struct stat *st) {
 
     memset(st, 0, sizeof(*st));
     st->st_dev = 1;
+    st->st_rdev = (dev_t)node->rdev;
     st->st_ino = (ino_t)(((uintptr_t)node >> 4) | 1U);
     st->st_mode = node->mode;
     st->st_uid = node->uid;
@@ -646,6 +643,7 @@ int lstat(const char *path, struct stat *st) {
 
     memset(st, 0, sizeof(*st));
     st->st_dev = 1;
+    st->st_rdev = (dev_t)node->rdev;
     st->st_ino = (ino_t)(((uintptr_t)node >> 4) | 1U);
     st->st_mode = node->mode;
     st->st_uid = node->uid;
@@ -864,11 +862,13 @@ ssize_t readlink(const char *path, char *buf, size_t bufsiz) {
     char full[256];
     if (resolve_user_path(path, full) < 0) return -1;
     if (strncmp(full, "/proc/", 6) != 0) {
-        file_t *file = fs_find_file(full);
-        if (!file) return set_errno(ENOENT);
-        if (file->type != 2) return set_errno(EINVAL);
-        uint32_t count = fs_read_file_data(file, 0, buf, (uint32_t)bufsiz);
-        return (ssize_t)count;
+        vfs_node_t *node = vfs_lookup_nofollow(full);
+        if (!node) return set_errno(ENOENT);
+        if (node->type != VFS_NODE_SYMLINK) return set_errno(EINVAL);
+        if (!node->ops || !node->ops->read) return set_errno(EINVAL);
+        int got = vfs_read(node, 0, buf, (uint32_t)bufsiz);
+        if (got < 0) return set_errno(EIO);
+        return (ssize_t)got;
     }
 
     const char *cursor = full + 6;
@@ -1031,17 +1031,35 @@ static inline uint64_t rdtsc(void) {
 }
 
 int usleep(useconds_t usec) {
-    const uint64_t tsc_per_second = 1000000000ULL;
-    uint64_t ticks = (tsc_per_second / 1000000ULL) * usec;
-    uint64_t start = rdtsc();
-    while (rdtsc() - start < ticks) {
-        task_yield();
+    if (usec == 0) return 0;
+    uint32_t ms = (uint32_t)(usec / 1000U);
+    if (ms > 0) {
+        uint64_t ticks = pit_ticks_from_ms(ms);
+        if (ticks > 0) task_sleep_ticks(ticks);
+        usec %= 1000U;
+    }
+    if (usec > 0) {
+        extern uint64_t linux_get_tsc_hz(void);
+        uint64_t hz = linux_get_tsc_hz();
+        if (!hz) hz = 2000000000ULL;
+        uint64_t spin = (hz / 1000000ULL) * (uint64_t)usec;
+        uint64_t start = rdtsc();
+        while (rdtsc() - start < spin) {
+            if (usec >= 500U) task_yield();
+        }
     }
     return 0;
 }
 
 unsigned int sleep(unsigned int seconds) {
-    for (unsigned int i = 0; i < seconds; i++) usleep(1000000);
+    if (seconds == 0) return 0;
+    uint64_t remaining_ms = (uint64_t)seconds * 1000ULL;
+    while (remaining_ms > 0) {
+        uint32_t chunk_ms = remaining_ms > 60000ULL ? 60000U : (uint32_t)remaining_ms;
+        uint64_t ticks = pit_ticks_from_ms(chunk_ms);
+        task_sleep_ticks(ticks ? ticks : 1);
+        remaining_ms -= chunk_ms;
+    }
     return 0;
 }
 

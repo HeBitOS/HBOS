@@ -1,8 +1,12 @@
 #include "ext2.h"
 #include "block.h"
 #include "errno.h"
+#include "lib/crc32c.h"
 #include "rtc.h"
 #include "string.h"
+#ifndef HBOS_HOST_SHIM_H
+#include "core/pmm.h"
+#endif
 
 /*
  * 写路径的错误码约定
@@ -160,63 +164,208 @@ static uint32_t ext2_read_sector(uint32_t partition_lba, uint32_t lba, uint8_t *
     return block_read_sector(partition_lba + lba, buf) == 0 ? 1 : 0;
 }
 
+static uint32_t ext4_csum_ino_gen(const ext2_fs_t *fs, uint32_t ino, uint32_t gen) {
+    uint32_t c = hbos_crc32c_raw(fs->csum_seed, &ino, 4);
+    return hbos_crc32c_raw(c, &gen, 4);
+}
+
+static void ext4_sign_bgd_buf(const ext2_fs_t *fs, uint32_t group, uint8_t *bgd_raw) {
+    if (!fs->has_metadata_csum) return;
+    uint32_t dsz = fs->desc_size >= 64 ? 64u : 32u;
+    bgd_raw[0x1E] = 0;
+    bgd_raw[0x1F] = 0;
+    uint32_t c = hbos_crc32c_raw(fs->csum_seed, &group, 4);
+    c = hbos_crc32c_raw(c, bgd_raw, dsz);
+    bgd_raw[0x1E] = (uint8_t)(c & 0xFFu);
+    bgd_raw[0x1F] = (uint8_t)((c >> 8) & 0xFFu);
+}
+
+static void ext4_update_bm_csum_in_bgd(const ext2_fs_t *fs, uint8_t *bgd_raw,
+                                        int is_inode_bm, const uint8_t *bm, uint32_t bits) {
+    if (!fs->has_metadata_csum) return;
+    uint32_t bytes = (bits + 7u) / 8u;
+    uint32_t c = hbos_crc32c_raw(fs->csum_seed, bm, bytes);
+    uint32_t lo_off = is_inode_bm ? 0x1Au : 0x18u;
+    bgd_raw[lo_off]     = (uint8_t)(c & 0xFFu);
+    bgd_raw[lo_off + 1] = (uint8_t)((c >> 8) & 0xFFu);
+    if (fs->desc_size >= 64u) {
+        uint32_t hi_off = is_inode_bm ? 0x3Au : 0x38u;
+        bgd_raw[hi_off]     = (uint8_t)((c >> 16) & 0xFFu);
+        bgd_raw[hi_off + 1] = (uint8_t)((c >> 24) & 0xFFu);
+    }
+}
+
 static const char *g_ext2_error = "ok";
 
 const char *ext2_last_error(void) { return g_ext2_error; }
 
-int ext2_mount(uint32_t partition_lba, ext2_fs_t *fs)
+/** 4-way set-associative Clock block cache.
+ * Static 8 MiB fallback for host tests & small-RAM setups; on >= 256 MiB
+ * free RAM in the kernel, dynamically expanded to 128 MiB across 16 MiB
+ * physically-contiguous PMM slabs + 64 KiB (16-block) contiguous readahead. */
+#define EXT2_BC_FALLBACK_SETS 512u
+#define EXT2_BC_SLAB_SETS     1024u
+#define EXT2_BC_SLABS         8u
+#define EXT2_BC_MAX_SETS      (EXT2_BC_SLAB_SETS * EXT2_BC_SLABS)
+#define EXT2_BC_WAYS          4u
+#define EXT2_BC_SLOT_BYTES    4096u
+#define EXT2_BC_RA_BLOCKS     16u
+
+typedef struct {
+    uint32_t part_lba;
+    uint32_t block;
+    uint16_t bsize;
+    uint8_t  valid;
+    uint8_t  ref;
+} ext2_bcache_tag_t;
+
+static uint8_t           g_bc_fallback[EXT2_BC_FALLBACK_SETS][EXT2_BC_WAYS][EXT2_BC_SLOT_BYTES] __attribute__((aligned(8)));
+static ext2_bcache_tag_t g_bc_tags[EXT2_BC_MAX_SETS][EXT2_BC_WAYS];
+static uint8_t           g_bc_hand[EXT2_BC_MAX_SETS];
+static uint8_t          *g_bc_slabs[EXT2_BC_SLABS];
+static uint32_t          g_bc_sets = EXT2_BC_FALLBACK_SETS;
+static uint8_t           g_bc_ra_buf[EXT2_BC_RA_BLOCKS * EXT2_BC_SLOT_BYTES] __attribute__((aligned(4096)));
+
+static void ext2_bcache_init_large(void)
+{
+#ifndef HBOS_HOST_SHIM_H
+    if (g_bc_sets == EXT2_BC_MAX_SETS) return;
+    if (pmm_get_free_mem() < (256ULL << 20)) return;
+    const size_t slab_bytes = (size_t)EXT2_BC_SLAB_SETS * EXT2_BC_WAYS * EXT2_BC_SLOT_BYTES;
+    const size_t slab_pages = slab_bytes / 4096u;
+    for (uint32_t i = 0; i < EXT2_BC_SLABS; i++) {
+        if (g_bc_slabs[i]) continue;
+        uint64_t phys = pmm_alloc_blocks(slab_pages);
+        if (!phys) {
+            for (uint32_t j = 0; j < i; j++) {
+                if (g_bc_slabs[j]) {
+                    pmm_free_blocks((uint64_t)(uintptr_t)g_bc_slabs[j], slab_pages);
+                    g_bc_slabs[j] = NULL;
+                }
+            }
+            return;
+        }
+        g_bc_slabs[i] = (uint8_t *)(uintptr_t)phys;
+    }
+    memset(g_bc_tags, 0, sizeof(g_bc_tags));
+    memset(g_bc_hand, 0, sizeof(g_bc_hand));
+    g_bc_sets = EXT2_BC_MAX_SETS;
+#endif
+}
+
+static inline uint8_t *ext2_bcache_slot_ptr(uint32_t set, uint32_t way)
+{
+    if (g_bc_sets == EXT2_BC_MAX_SETS) {
+        uint32_t slab = set / EXT2_BC_SLAB_SETS;
+        uint32_t s_in = set % EXT2_BC_SLAB_SETS;
+        return g_bc_slabs[slab] +
+               ((size_t)s_in * EXT2_BC_WAYS + way) * EXT2_BC_SLOT_BYTES;
+    }
+    return g_bc_fallback[set][way];
+}
+
+static void ext2_bcache_invalidate_part(uint32_t part_lba)
+{
+    for (uint32_t s = 0; s < g_bc_sets; s++) {
+        for (uint32_t w = 0; w < EXT2_BC_WAYS; w++) {
+            if (g_bc_tags[s][w].valid && g_bc_tags[s][w].part_lba == part_lba)
+                g_bc_tags[s][w].valid = 0;
+        }
+    }
+}
+
+static void ext2_bcache_invalidate_block(uint32_t part_lba, uint32_t block)
+{
+    uint32_t s = block % g_bc_sets;
+    for (uint32_t w = 0; w < EXT2_BC_WAYS; w++) {
+        if (g_bc_tags[s][w].valid &&
+            g_bc_tags[s][w].part_lba == part_lba &&
+            g_bc_tags[s][w].block == block)
+            g_bc_tags[s][w].valid = 0;
+    }
+}
+
+static void ext2_bcache_insert(uint32_t part_lba, uint32_t block,
+                               uint32_t bsize, const uint8_t *src, int mark_ref)
+{
+    uint32_t set = block % g_bc_sets;
+    for (uint32_t w = 0; w < EXT2_BC_WAYS; w++) {
+        ext2_bcache_tag_t *t = &g_bc_tags[set][w];
+        if (t->valid && t->block == block &&
+            t->part_lba == part_lba && t->bsize == bsize) {
+            if (mark_ref) t->ref = 1;
+            return;
+        }
+    }
+    uint32_t h = g_bc_hand[set] % EXT2_BC_WAYS;
+    for (;;) {
+        if (!g_bc_tags[set][h].valid || !g_bc_tags[set][h].ref) break;
+        g_bc_tags[set][h].ref = 0;
+        h = (h + 1u) % EXT2_BC_WAYS;
+    }
+    g_bc_hand[set] = (uint8_t)((h + 1u) % EXT2_BC_WAYS);
+    g_bc_tags[set][h].valid = 0;
+    memcpy(ext2_bcache_slot_ptr(set, h), src, bsize);
+    g_bc_tags[set][h].part_lba = part_lba;
+    g_bc_tags[set][h].block = block;
+    g_bc_tags[set][h].bsize = (uint16_t)bsize;
+    g_bc_tags[set][h].valid = 1;
+    g_bc_tags[set][h].ref = (uint8_t)(mark_ref ? 1 : 0);
+}
+
+static int ext2_mount_impl(uint32_t partition_lba, ext2_fs_t *fs, int allow_ext4_rw)
 {
     g_ext2_error = "ok";
     if (!fs) return -1;
     memset(fs, 0, sizeof(*fs));
+    ext2_bcache_init_large();
+    ext2_bcache_invalidate_part(partition_lba);
 
     uint32_t sb_lba = EXT2_SUPERBLOCK_OFFSET / BLOCK_SECTOR_SIZE;
-    uint8_t sector[BLOCK_SECTOR_SIZE] __attribute__((aligned(2)));
+    uint8_t sb_raw[EXT2_SUPERBLOCK_SIZE] __attribute__((aligned(2)));
 
-    if (!ext2_read_sector(partition_lba, sb_lba, sector)) return -1;
-    memcpy(&fs->sb, sector, sizeof(ext2_superblock_t));
+    if (block_read_sectors(partition_lba + sb_lba, sb_raw,
+                           EXT2_SUPERBLOCK_SIZE / BLOCK_SECTOR_SIZE) != 0)
+        return -1;
+    memcpy(&fs->sb, sb_raw, sizeof(ext2_superblock_t));
 
     if (fs->sb.s_magic != EXT2_SIGNATURE) {
         g_ext2_error = "bad magic";
         return -1;
     }
 
-    /* ext4（extent / 64bit / flex_bg）和需要日志回放的 ext3 不能按 ext2 读：
-     * 硬挂上去会把 extent 树当块指针解释，读出来是垃圾，写下去就是破坏。 */
     uint32_t incompat = fs->sb.s_feature_incompat;
     if (incompat & EXT2_INCOMPAT_RECOVER) {
         g_ext2_error = "journal needs replay (ext3 dirty)";
         return -1;
     }
-    fs->feature_incompat = incompat;
-    fs->desc_size = (incompat & EXT2_INCOMPAT_64BIT) ? 64 : 32;
-    /* ext4（extent/64bit）只读：现有写路径只会写直接/间接块指针，往 extent
-     * inode 上写等于破坏文件系统。
-     *
-     * 另外三类元数据校验特性同样必须只读——它们把校验和写进了块位图 /
-     * 组描述符 / 目录块尾巴，我们的写路径不会重算，写下去就是"校验和错误"
-     * 的卷：
-     *   ro_compat GDT_CSUM(0x10)      组描述符校验和
-     *   ro_compat METADATA_CSUM(0x400) 位图/inode/目录块校验和
-     *   incompat META_BG(0x10)        组描述符被搬进元块组，read_bgd 会取错位置
-     * 只读挂载仍然可用（读路径不校验校验和）。 */
     uint32_t ro_compat = fs->sb.s_feature_ro_compat;
-    fs->read_only = (incompat & (EXT2_INCOMPAT_EXTENTS | EXT2_INCOMPAT_64BIT |
-                                 EXT2_INCOMPAT_META_BG)) != 0 ||
-                    (ro_compat & (EXT2_RO_COMPAT_GDT_CSUM |
-                                  EXT2_RO_COMPAT_METADATA_CSUM)) != 0;
+    fs->feature_incompat = incompat;
+    fs->feature_ro_compat = ro_compat;
+    fs->desc_size = (incompat & EXT2_INCOMPAT_64BIT) ? 64 : 32;
     fs->has_filetype = (incompat & EXT2_INCOMPAT_FILETYPE) != 0;
+    fs->has_metadata_csum = (ro_compat & EXT2_RO_COMPAT_METADATA_CSUM) != 0;
+    if (incompat & EXT2_INCOMPAT_CSUM_SEED) {
+        memcpy(&fs->csum_seed, sb_raw + 0x270, 4);
+    } else {
+        fs->csum_seed = hbos_crc32c_raw(0xFFFFFFFFu, fs->sb.s_uuid, 16);
+    }
 
-    /* 这些特性改变了"文件数据放在哪"或"目录项怎么编码"，按块指针读出来
-     * 只会是垃圾。宁可挂载失败（错误串说明原因），也不要让上层读到错数据。 */
+    if (allow_ext4_rw) {
+        /* META_BG 改变组描述符分布，仍保持只读；其余现代 ext4 特性均可读写。 */
+        fs->read_only = (incompat & EXT2_INCOMPAT_META_BG) != 0;
+    } else {
+        fs->read_only = (incompat & (EXT2_INCOMPAT_EXTENTS | EXT2_INCOMPAT_64BIT |
+                                     EXT2_INCOMPAT_META_BG)) != 0 ||
+                        (ro_compat & (EXT2_RO_COMPAT_GDT_CSUM |
+                                      EXT2_RO_COMPAT_METADATA_CSUM)) != 0;
+    }
+
     if (incompat & (EXT2_INCOMPAT_INLINE_DATA | EXT2_INCOMPAT_ENCRYPT)) {
         g_ext2_error = "ext4 inline_data/encrypt unsupported";
         return -1;
     }
 
-    /* 卷参数全部来自磁盘，必须在使用前校验：下面的组数/组内 inode 数计算
-     * 是整数除法，s_blocks_per_group == 0 会直接 #DE 打死内核（不是返回错误）。
-     * e2fsck 能容忍的"可疑但可修"超级块，我们也至少要能安全拒绝。 */
     fs->block_size = 1024U << fs->sb.s_log_block_size;
     fs->inode_size = fs->sb.s_inode_size ? fs->sb.s_inode_size : 128;
     if (fs->sb.s_blocks_per_group == 0 || fs->sb.s_inodes_per_group == 0 ||
@@ -236,21 +385,25 @@ int ext2_mount(uint32_t partition_lba, ext2_fs_t *fs)
     fs->partition_lba = partition_lba;
     fs->mounted = 1;
 
-    /* 挂载即置脏：核心里没有任何"写回缓存"，但多步写（目录项→inode→位图）
-     * 不是原子的，崩溃后必须让 e2fsck 做全检。只读卷（ext4 布局）不写。 */
     if (!fs->read_only) {
         fs->sb.s_state &= (uint16_t)~EXT2_VALID_FS;
         fs->sb.s_mtime = ext2_now();
         fs->sb.s_wtime = fs->sb.s_mtime;
         if (ext2_write_superblock(fs) < 0) {
-            /* 只读介质（写保护块设备 / 只读镜像）：标脏失败不是致命错误，
-             * 降级为只读挂载 —— 读路径完全可用，写路径返回 -EROFS，比
-             * "整盘挂不上"更符合用户预期。 */
             fs->read_only = 1;
             g_ext2_error = "read-only medium (cannot mark dirty)";
         }
     }
+    (void)ext2_read_sector;
     return 0;
+}
+
+int ext2_mount(uint32_t partition_lba, ext2_fs_t *fs) {
+    return ext2_mount_impl(partition_lba, fs, 0);
+}
+
+int ext4_mount(uint32_t partition_lba, ext2_fs_t *fs) {
+    return ext2_mount_impl(partition_lba, fs, 1);
 }
 
 /**
@@ -269,6 +422,44 @@ int ext2_mount(uint32_t partition_lba, ext2_fs_t *fs)
 int ext2_read_block(ext2_fs_t *fs, uint32_t block, uint8_t *buf)
 {
     if (!fs || !fs->mounted || !buf) return -1;
+
+    uint32_t bsize = fs->block_size;
+    if (bsize > 0 && bsize <= EXT2_BC_SLOT_BYTES) {
+        uint32_t set = block % g_bc_sets;
+        for (uint32_t w = 0; w < EXT2_BC_WAYS; w++) {
+            ext2_bcache_tag_t *t = &g_bc_tags[set][w];
+            if (t->valid && t->block == block &&
+                t->part_lba == fs->partition_lba && t->bsize == bsize) {
+                t->ref = 1;
+                memcpy(buf, ext2_bcache_slot_ptr(set, w), bsize);
+                return 0;
+            }
+        }
+        uint32_t sectors_per_block = bsize / BLOCK_SECTOR_SIZE;
+        uint32_t start_lba = block * sectors_per_block;
+        uint32_t ra_blocks = 1u;
+        uint32_t dev_sectors = block_sector_count();
+        if (sectors_per_block > 0 &&
+            fs->sb.s_blocks_count > block &&
+            fs->partition_lba < dev_sectors &&
+            start_lba < dev_sectors - fs->partition_lba) {
+            uint32_t avail_blk_fs = fs->sb.s_blocks_count - block;
+            uint32_t avail_blk_dev =
+                (dev_sectors - fs->partition_lba - start_lba) / sectors_per_block;
+            uint32_t avail = avail_blk_fs < avail_blk_dev ? avail_blk_fs : avail_blk_dev;
+            ra_blocks = avail > EXT2_BC_RA_BLOCKS ? EXT2_BC_RA_BLOCKS : avail;
+            if (ra_blocks == 0u) ra_blocks = 1u;
+        }
+        if (block_read_sectors(fs->partition_lba + start_lba,
+                               g_bc_ra_buf, ra_blocks * sectors_per_block) != 0)
+            return -1;
+        for (uint32_t i = 0; i < ra_blocks; i++) {
+            ext2_bcache_insert(fs->partition_lba, block + i, bsize,
+                               g_bc_ra_buf + (size_t)i * bsize, i == 0);
+        }
+        memcpy(buf, g_bc_ra_buf, bsize);
+        return 0;
+    }
 
     uint32_t sectors_per_block = fs->block_size / BLOCK_SECTOR_SIZE;
     uint32_t start_lba = block * sectors_per_block;
@@ -603,29 +794,50 @@ int ext2_write_block(ext2_fs_t *fs, uint32_t block, const uint8_t *buf)
     }
     uint32_t spb = fs->block_size / BLOCK_SECTOR_SIZE;
     uint32_t start = block * spb;
-    return block_write_sectors(fs->partition_lba + start, buf, spb) == 0 ? 0 : -1;
+    if (block_write_sectors(fs->partition_lba + start, buf, spb) != 0)
+        return -1;
+    if (fs->block_size <= EXT2_BC_SLOT_BYTES) {
+        uint32_t set = block % g_bc_sets;
+        for (uint32_t w = 0; w < EXT2_BC_WAYS; w++) {
+            ext2_bcache_tag_t *t = &g_bc_tags[set][w];
+            if (t->valid && t->block == block &&
+                t->part_lba == fs->partition_lba && t->bsize == fs->block_size) {
+                memcpy(ext2_bcache_slot_ptr(set, w), buf, fs->block_size);
+                t->ref = 1;
+                break;
+            }
+        }
+    }
+    return 0;
 }
 
-static int ext2_write_bgd(ext2_fs_t *fs, uint32_t group, const ext2_bgd_t *bgd)
+static int ext2_write_bgd_with_bm(ext2_fs_t *fs, uint32_t group, const ext2_bgd_t *bgd,
+                                  int bm_kind, const uint8_t *bm, uint32_t bm_bits)
 {
     uint32_t bgd_block = fs->sb.s_first_data_block + 1;
-    uint32_t bgd_offset = group * (fs->desc_size ? fs->desc_size : sizeof(ext2_bgd_t));
+    uint32_t dsz = fs->desc_size ? fs->desc_size : sizeof(ext2_bgd_t);
+    uint32_t bgd_offset = group * dsz;
     uint32_t block_offset = bgd_offset / fs->block_size;
     uint32_t byte_offset  = bgd_offset % fs->block_size;
     uint8_t block_buf[4096] __attribute__((aligned(2)));
     if (fs->block_size > 4096) return -1;
     if (ext2_read_block(fs, bgd_block + block_offset, block_buf) < 0) return -1;
     memcpy(block_buf + byte_offset, bgd, sizeof(ext2_bgd_t));
+    if (bm_kind > 0 && bm) {
+        ext4_update_bm_csum_in_bgd(fs, block_buf + byte_offset, bm_kind == 2, bm, bm_bits);
+    }
+    ext4_sign_bgd_buf(fs, group, block_buf + byte_offset);
     return ext2_write_block(fs, bgd_block + block_offset, block_buf);
+}
+
+static int ext2_write_bgd(ext2_fs_t *fs, uint32_t group, const ext2_bgd_t *bgd)
+{
+    return ext2_write_bgd_with_bm(fs, group, bgd, 0, NULL, 0);
 }
 
 static int ext2_write_superblock(ext2_fs_t *fs)
 {
     if (!fs || fs->read_only) return -1;
-    /* 读出原始 1024 字节超级块，只覆盖我方结构体覆盖的头部 256 字节。
-     * 早先直接写一个 512 字节栈缓冲，其中 256 字节之后是未初始化垃圾，
-     * 会把 s_default_mount_opts / s_mkfs_time 等字段写坏 —— e2fsck 直接
-     * 判"超级块损坏"（实测）。 */
     uint8_t sb_raw[EXT2_SUPERBLOCK_SIZE] __attribute__((aligned(2)));
     uint32_t sb_lba = EXT2_SUPERBLOCK_OFFSET / BLOCK_SECTOR_SIZE;
     uint32_t sectors = EXT2_SUPERBLOCK_SIZE / BLOCK_SECTOR_SIZE;
@@ -634,6 +846,12 @@ static int ext2_write_superblock(ext2_fs_t *fs)
     uint32_t copy_sz = sizeof(ext2_superblock_t);
     if (copy_sz > EXT2_SUPERBLOCK_SIZE) copy_sz = EXT2_SUPERBLOCK_SIZE;
     memcpy(sb_raw, &fs->sb, copy_sz);
+    if (fs->has_metadata_csum) {
+        uint32_t c = hbos_crc32c_raw(0xFFFFFFFFu, sb_raw, 0x3FCu);
+        memcpy(sb_raw + 0x3FCu, &c, 4);
+    }
+    ext2_bcache_invalidate_block(fs->partition_lba, 0u);
+    ext2_bcache_invalidate_block(fs->partition_lba, 1u);
     return block_write_sectors(fs->partition_lba + sb_lba, sb_raw, sectors) == 0 ? 0 : -1;
 }
 
@@ -659,7 +877,32 @@ int ext2_write_inode(ext2_fs_t *fs, uint32_t inode_num, const ext2_inode_t *inod
     uint8_t block_buf[4096] __attribute__((aligned(2)));
     if (fs->block_size > 4096) return -1;
     if (ext2_read_block(fs, bgd.bg_inode_table + block_off, block_buf) < 0) return -1;
-    memcpy(block_buf + byte_off, inode, sizeof(ext2_inode_t));
+    uint8_t *raw = block_buf + byte_off;
+    memcpy(raw, inode, sizeof(ext2_inode_t));
+    if (fs->has_metadata_csum) {
+        if (fs->inode_size >= 160) {
+            uint16_t extra = 0;
+            memcpy(&extra, raw + 0x80, 2);
+            if (extra == 0) {
+                extra = 32u;
+                memcpy(raw + 0x80, &extra, 2);
+            }
+        }
+        raw[0x7C] = 0;
+        raw[0x7D] = 0;
+        if (fs->inode_size >= 132) {
+            raw[0x82] = 0;
+            raw[0x83] = 0;
+        }
+        uint32_t seed = ext4_csum_ino_gen(fs, inode_num, inode->i_generation);
+        uint32_t c = hbos_crc32c_raw(seed, raw, fs->inode_size);
+        raw[0x7C] = (uint8_t)(c & 0xFFu);
+        raw[0x7D] = (uint8_t)((c >> 8) & 0xFFu);
+        if (fs->inode_size >= 132) {
+            raw[0x82] = (uint8_t)((c >> 16) & 0xFFu);
+            raw[0x83] = (uint8_t)((c >> 24) & 0xFFu);
+        }
+    }
     return ext2_write_block(fs, bgd.bg_inode_table + block_off, block_buf);
 }
 
@@ -728,7 +971,7 @@ uint32_t ext2_alloc_block(ext2_fs_t *fs)
         /* 计数来自磁盘，可能已经被写坏：先夹住再减，避免无符号下溢成
          * 约 42 亿，让 e2fsck 看到"空闲块比卷还大"。 */
         if (bgd.bg_free_blocks_count) bgd.bg_free_blocks_count--;
-        ext2_write_bgd(fs, g, &bgd);
+        ext2_write_bgd_with_bm(fs, g, &bgd, 1, bitmap, bpg);
         if (fs->sb.s_free_blocks_count) fs->sb.s_free_blocks_count--;
         ext2_write_superblock(fs);
         return g * bpg + i + fs->sb.s_first_data_block;
@@ -736,26 +979,16 @@ uint32_t ext2_alloc_block(ext2_fs_t *fs)
     return 0;
 }
 
-/**
- * @brief 释放一个数据块：清位图位并回写组描述符与超级块的空闲计数。
- * @param fs    已挂载实例
- * @param block 待释放的物理块号（0 是保留无效块号，直接拒绝）
- * @return 0 成功，-1 参数非法、越界或底层读写失败
- */
 int ext2_free_block(ext2_fs_t *fs, uint32_t block)
 {
     if (!fs || !fs->mounted || !block) return -EINVAL;
     if (fs->read_only) return -EROFS;
-    /* 卷内块号上界：fast symlink 的 i_block 里存的是目标路径文本，误当块号
-     * 释放会把别的文件的块标成空闲（实测：'a.txt' 的第 5 字节 't'=0x74 →
-     * 块 116，破坏 lost+found）。越界一律拒绝。 */
     if (block >= fs->sb.s_blocks_count) return -EINVAL;
     uint32_t bpg = fs->sb.s_blocks_per_group;
     if (bpg == 0) return -1;
     if ((bpg + 7u) / 8u > EXT2_BITMAP_BUF_BYTES) return -1;
     uint32_t adj = block - fs->sb.s_first_data_block;
     uint32_t g = adj / bpg, i = adj % bpg;
-    /* 越界块号会算出超范围的组号，先拦下来再碰组描述符表 */
     if (g >= fs->block_group_count) return -1;
     ext2_bgd_t bgd;
     if (ext2_read_bgd(fs, g, &bgd) < 0) return -1;
@@ -764,7 +997,7 @@ int ext2_free_block(ext2_fs_t *fs, uint32_t block)
     bitmap[i / 8] &= ~(1u << (i % 8));
     if (ext2_write_block(fs, bgd.bg_block_bitmap, bitmap) < 0) return -1;
     bgd.bg_free_blocks_count++;
-    ext2_write_bgd(fs, g, &bgd);
+    ext2_write_bgd_with_bm(fs, g, &bgd, 1, bitmap, bpg);
     fs->sb.s_free_blocks_count++;
     return ext2_write_superblock(fs);
 }
@@ -796,7 +1029,7 @@ uint32_t ext2_alloc_inode(ext2_fs_t *fs)
         bitmap[i >> 3] |= (uint8_t)(1u << (i & 7u));
         if (ext2_write_block(fs, bgd.bg_inode_bitmap, bitmap) < 0) return 0;
         if (bgd.bg_free_inodes_count) bgd.bg_free_inodes_count--;
-        ext2_write_bgd(fs, g, &bgd);
+        ext2_write_bgd_with_bm(fs, g, &bgd, 2, bitmap, ipg);
         if (fs->sb.s_free_inodes_count) fs->sb.s_free_inodes_count--;
         ext2_write_superblock(fs);
         return g * ipg + i + 1;
@@ -804,16 +1037,6 @@ uint32_t ext2_alloc_inode(ext2_fs_t *fs)
     return 0;
 }
 
-/**
- * @brief 释放一个 inode：清 inode 位图对应位并回写计数。
- *
- * s_inodes_per_group 来自磁盘超级块；若镜像损坏使其为 0，下面的除法会触发
- * #DE 除零异常直接打死内核，故必须先校验（块分配路径同样校验）。
- *
- * @param fs        已挂载实例
- * @param inode_num 待释放 inode 号（0 无效）
- * @return 0 成功，-1 参数非法或底层读写失败
- */
 int ext2_free_inode(ext2_fs_t *fs, uint32_t inode_num)
 {
     if (!fs || !fs->mounted || inode_num == 0) return -EINVAL;
@@ -829,7 +1052,7 @@ int ext2_free_inode(ext2_fs_t *fs, uint32_t inode_num)
     bitmap[i >> 3] &= (uint8_t)~(1u << (i & 7u));
     if (ext2_write_block(fs, bgd.bg_inode_bitmap, bitmap) < 0) return -1;
     if (bgd.bg_free_inodes_count < 0xFFFFu) bgd.bg_free_inodes_count++;
-    ext2_write_bgd(fs, g, &bgd);
+    ext2_write_bgd_with_bm(fs, g, &bgd, 2, bitmap, ipg);
     if (fs->sb.s_free_inodes_count < fs->sb.s_inodes_count) fs->sb.s_free_inodes_count++;
     return ext2_write_superblock(fs);
 }
@@ -851,6 +1074,63 @@ int ext2_free_inode(ext2_fs_t *fs, uint32_t inode_num)
 static uint8_t g_io_buf[4096]   __attribute__((aligned(8)));
 static uint8_t g_map_buf[4096]  __attribute__((aligned(8)));
 static uint8_t g_free_buf[3][4096] __attribute__((aligned(8)));
+
+typedef struct {
+    ext2_fs_t *fs;
+    uint32_t   ino;
+    uint32_t   gen;
+} ext4_ext_ctx_t;
+
+static int ext4_cb_wr(void *ctx, uint32_t blk, const void *buf) {
+    ext4_ext_ctx_t *c = (ext4_ext_ctx_t *)ctx;
+    return ext2_write_block(c->fs, blk, (const uint8_t *)buf);
+}
+static int ext4_cb_rd(void *ctx, uint32_t blk, void *buf) {
+    ext4_ext_ctx_t *c = (ext4_ext_ctx_t *)ctx;
+    return ext2_read_block(c->fs, blk, (uint8_t *)buf);
+}
+static uint32_t ext4_cb_alloc(void *ctx) {
+    ext4_ext_ctx_t *c = (ext4_ext_ctx_t *)ctx;
+    return ext2_alloc_block(c->fs);
+}
+static int ext4_cb_free(void *ctx, uint32_t blk) {
+    ext4_ext_ctx_t *c = (ext4_ext_ctx_t *)ctx;
+    return ext2_free_block(c->fs, blk);
+}
+static void ext4_cb_sign(void *ctx, void *blk_buf, uint32_t block_size) {
+    ext4_ext_ctx_t *c = (ext4_ext_ctx_t *)ctx;
+    if (!c->fs->has_metadata_csum || block_size < 16u) return;
+    uint32_t seed = ext4_csum_ino_gen(c->fs, c->ino, c->gen);
+    uint32_t sum = hbos_crc32c_raw(seed, blk_buf, block_size - 4u);
+    memcpy((uint8_t *)blk_buf + block_size - 4u, &sum, 4);
+}
+static void ext4_fill_ext_ops(ext4_ext_ctx_t *ectx, ext4_extent_ops_t *ops,
+                              ext2_fs_t *fs, uint32_t ino, uint32_t gen) {
+    ectx->fs = fs; ectx->ino = ino; ectx->gen = gen;
+    ops->rd = ext4_cb_rd;
+    ops->wr = ext4_cb_wr;
+    ops->alloc_blk = ext4_cb_alloc;
+    ops->free_blk = ext4_cb_free;
+    ops->sign_blk = fs->has_metadata_csum ? ext4_cb_sign : NULL;
+    ops->buf = g_map_buf;
+    ops->buf2 = g_free_buf[0];
+    ops->has_csum_tail = fs->has_metadata_csum ? 1 : 0;
+}
+
+static void ext4_sign_dir_blk(const ext2_fs_t *fs, uint32_t dir_ino,
+                              const ext2_inode_t *dir, uint8_t *blk) {
+    if (!fs->has_metadata_csum || fs->block_size < 24u) return;
+    uint32_t tail_off = fs->block_size - 12u;
+    memset(blk + tail_off, 0, 12u);
+    ext2_dir_entry_t *tail = (ext2_dir_entry_t *)(void *)(blk + tail_off);
+    tail->inode = 0;
+    tail->rec_len = 12u;
+    tail->name_len = 0;
+    tail->file_type = 0xDEu;
+    uint32_t seed = ext4_csum_ino_gen(fs, dir_ino, dir ? dir->i_generation : 0u);
+    uint32_t c = hbos_crc32c_raw(seed, blk, tail_off);
+    memcpy(blk + fs->block_size - 4u, &c, 4);
+}
 
 /** 目录项 file_type → 目录项类型字节（无 FILETYPE 特性时该字段另作他用）。 */
 static void ext2_dirent_set_name(ext2_fs_t *fs, ext2_dir_entry_t *e,
@@ -886,10 +1166,17 @@ static uint8_t ext2_ftype_from_mode(uint16_t mode) {
  *         -EIO 底层读写失败。失败时 inode 内容可能已被部分修改（调用方按
  *         失败处理即可，不要继续写）。
  */
-static int ext2_inode_set_block(ext2_fs_t *fs, ext2_inode_t *inode,
-                                uint32_t block_idx, uint32_t phys,
-                                uint32_t *meta_out)
+static int ext2_inode_set_block_ino(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *inode,
+                                    uint32_t block_idx, uint32_t phys,
+                                    uint32_t *meta_out)
 {
+    if (inode->i_flags & EXT2_EXTENTS_FL) {
+        ext4_ext_ctx_t ectx;
+        ext4_extent_ops_t ops;
+        ext4_fill_ext_ops(&ectx, &ops, fs, ino, inode->i_generation);
+        return ext4_extent_insert(&ops, &ectx, (uint8_t *)inode->i_block,
+                                  fs->block_size, block_idx, phys, meta_out);
+    }
     uint32_t apb = fs->block_size / 4;
 
     if (block_idx < EXT2_NDIR_BLOCKS) {
@@ -1027,17 +1314,26 @@ static uint32_t ext2_release_ind(ext2_fs_t *fs, uint32_t blk, int level)
     return freed;
 }
 
-/** 释放 inode 引用的**全部**块（直接 12 + 三级间接），并清零块指针。 */
-static uint32_t ext2_inode_release_all(ext2_fs_t *fs, ext2_inode_t *inode)
+/** 释放 inode 引用的全部块（直接/间接 或 ext4 extent 树），并清零块指针。 */
+static uint32_t ext2_inode_release_all_ino(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *inode)
 {
+    if (inode->i_flags & EXT2_EXTENTS_FL) {
+        ext4_ext_ctx_t ectx;
+        ext4_extent_ops_t ops;
+        ext4_fill_ext_ops(&ectx, &ops, fs, ino, inode->i_generation);
+        uint32_t meta = 0;
+        (void)ext4_extent_truncate_from(&ops, &ectx, (uint8_t *)inode->i_block,
+                                        fs->block_size, 0, &meta);
+        ext4_extent_init_root((uint8_t *)inode->i_block);
+        inode->i_blocks = 0;
+        return meta;
+    }
     uint32_t freed = 0;
     for (uint32_t i = 0; i < EXT2_NDIR_BLOCKS; i++) {
         if (!inode->i_block[i]) continue;
         if (ext2_free_block(fs, inode->i_block[i]) == 0) freed++;
         inode->i_block[i] = 0;
     }
-    /* i_block 在 packed 结构里，不能对成员取地址（编译器按未对齐指针处理）；
-     * 按值传进去，回来统一清零。 */
     freed += ext2_release_ind(fs, inode->i_block[EXT2_IND_BLOCK], 1);
     freed += ext2_release_ind(fs, inode->i_block[EXT2_DIND_BLOCK], 2);
     freed += ext2_release_ind(fs, inode->i_block[EXT2_TIND_BLOCK], 3);
@@ -1102,7 +1398,6 @@ int ext2_write_file(ext2_fs_t *fs, uint32_t inode_num,
     ext2_inode_t inode;
     if (ext2_read_inode(fs, inode_num, &inode) < 0) return -EIO;
     if ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) return -EISDIR;
-    if (inode.i_flags & EXT2_EXTENTS_FL) return -EROFS;  /* extent inode 只读 */
 
     uint32_t done = 0;
     while (done < count) {
@@ -1117,7 +1412,7 @@ int ext2_write_file(ext2_fs_t *fs, uint32_t inode_num,
             phys = ext2_alloc_block(fs);
             if (!phys) return done ? (int)done : -ENOSPC;
             uint32_t meta = 0;
-            int r = ext2_inode_set_block(fs, &inode, bidx, phys, &meta);
+            int r = ext2_inode_set_block_ino(fs, inode_num, &inode, bidx, phys, &meta);
             if (r < 0) {
                 (void)ext2_free_block(fs, phys);
                 return done ? (int)done : r;
@@ -1157,6 +1452,8 @@ static int ext2_dir_add(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir,
     uint32_t needed = (uint32_t)(sizeof(ext2_dir_entry_t) + name_len + 3u) & ~3u;
     if (needed > fs->block_size) return -EINVAL;   /* 没有 ENAMETOOLONG：名字长度按 EINVAL 拒绝 */
 
+    uint32_t limit = (fs->has_metadata_csum && fs->block_size > 24u)
+                         ? (fs->block_size - 12u) : fs->block_size;
     uint32_t nblocks = (dir->i_size + fs->block_size - 1) / fs->block_size;
     for (uint32_t b = 0; b < nblocks; b++) {
         uint32_t phys = ext2_inode_block(fs, dir, b);
@@ -1164,10 +1461,10 @@ static int ext2_dir_add(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir,
         if (ext2_read_block(fs, phys, g_io_buf) < 0) return -EIO;
 
         uint32_t off = 0;
-        while (off + sizeof(ext2_dir_entry_t) <= fs->block_size) {
+        while (off + sizeof(ext2_dir_entry_t) <= limit) {
             ext2_dir_entry_t *e = (ext2_dir_entry_t *)(void *)(g_io_buf + off);
             if (e->rec_len < sizeof(ext2_dir_entry_t) ||
-                off + e->rec_len > fs->block_size)
+                off + e->rec_len > limit)
                 break;
             uint32_t nlen = ext2_dirent_name_len(fs, e);
             uint32_t real_len = (uint32_t)(sizeof(ext2_dir_entry_t) + nlen + 3u) & ~3u;
@@ -1186,6 +1483,7 @@ static int ext2_dir_add(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir,
                 ne->inode = ino;
                 ne->rec_len = (uint16_t)(real_len ? slack : old_rec);
                 ext2_dirent_set_name(fs, ne, name, name_len, file_type);
+                ext4_sign_dir_blk(fs, dir_ino, dir, g_io_buf);
                 if (ext2_write_block(fs, phys, g_io_buf) < 0) return -EIO;
                 ext2_touch_dir(fs, dir_ino, dir);
                 return 0;
@@ -1201,15 +1499,16 @@ static int ext2_dir_add(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir,
     memset(g_io_buf, 0, fs->block_size);
     ext2_dir_entry_t *e = (ext2_dir_entry_t *)(void *)g_io_buf;
     e->inode = ino;
-    e->rec_len = (uint16_t)fs->block_size;
+    e->rec_len = (uint16_t)limit;
     ext2_dirent_set_name(fs, e, name, name_len, file_type);
+    ext4_sign_dir_blk(fs, dir_ino, dir, g_io_buf);
     if (ext2_write_block(fs, new_blk, g_io_buf) < 0) {
         (void)ext2_free_block(fs, new_blk);
         return -EIO;
     }
     uint32_t bidx = dir->i_size / fs->block_size;
     uint32_t meta = 0;
-    int r = ext2_inode_set_block(fs, dir, bidx, new_blk, &meta);
+    int r = ext2_inode_set_block_ino(fs, dir_ino, dir, bidx, new_blk, &meta);
     if (r < 0) {
         (void)ext2_free_block(fs, new_blk);
         return r;
@@ -1244,12 +1543,14 @@ static int ext2_dir_remove(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir,
         if (first->inode == 0 && first->rec_len == fs->block_size)
             continue;   /* htree 索引块 */
 
+        uint32_t limit = (fs->has_metadata_csum && fs->block_size > 24u)
+                             ? (fs->block_size - 12u) : fs->block_size;
         ext2_dir_entry_t *prev = 0;
         uint32_t off = 0;
-        while (off + sizeof(ext2_dir_entry_t) <= fs->block_size) {
+        while (off + sizeof(ext2_dir_entry_t) <= limit) {
             ext2_dir_entry_t *e = (ext2_dir_entry_t *)(void *)(g_io_buf + off);
             if (e->rec_len < sizeof(ext2_dir_entry_t) ||
-                off + e->rec_len > fs->block_size)
+                off + e->rec_len > limit)
                 break;
             uint32_t nlen = ext2_dirent_name_len(fs, e);
             if (e->inode != 0 && nlen == name_len &&
@@ -1261,6 +1562,7 @@ static int ext2_dir_remove(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir,
                     /* 块首项：清 inode 即可，rec_len 保持覆盖整块剩余空间 */
                     e->inode = 0;
                 }
+                ext4_sign_dir_blk(fs, dir_ino, dir, g_io_buf);
                 if (ext2_write_block(fs, phys, g_io_buf) < 0) return -EIO;
                 ext2_touch_dir(fs, dir_ino, dir);
                 return 0;
@@ -1299,24 +1601,27 @@ static int ext2_dir_is_empty(ext2_fs_t *fs, ext2_inode_t *dir)
 }
 
 /** 把目录里已有名字的 inode 号改指到 ino（rename 更新 ".." 用）。 */
-static int ext2_dir_repoint(ext2_fs_t *fs, ext2_inode_t *dir, const char *name,
-                            uint32_t ino)
+static int ext2_dir_repoint(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir,
+                            const char *name, uint32_t ino)
 {
     uint32_t name_len = (uint32_t)strlen(name);
+    uint32_t limit = (fs->has_metadata_csum && fs->block_size > 24u)
+                         ? (fs->block_size - 12u) : fs->block_size;
     uint32_t nblocks = (dir->i_size + fs->block_size - 1) / fs->block_size;
     for (uint32_t b = 0; b < nblocks; b++) {
         uint32_t phys = ext2_inode_block(fs, dir, b);
         if (!phys) continue;
         if (ext2_read_block(fs, phys, g_io_buf) < 0) return -EIO;
         uint32_t off = 0;
-        while (off + sizeof(ext2_dir_entry_t) <= fs->block_size) {
+        while (off + sizeof(ext2_dir_entry_t) <= limit) {
             ext2_dir_entry_t *e = (ext2_dir_entry_t *)(void *)(g_io_buf + off);
             if (e->rec_len < sizeof(ext2_dir_entry_t) ||
-                off + e->rec_len > fs->block_size)
+                off + e->rec_len > limit)
                 break;
             if (e->inode != 0 && ext2_dirent_name_len(fs, e) == name_len &&
                 memcmp(e->name, name, name_len) == 0) {
                 e->inode = ino;
+                ext4_sign_dir_blk(fs, dir_ino, dir, g_io_buf);
                 return ext2_write_block(fs, phys, g_io_buf) < 0 ? -EIO : 0;
             }
             off += e->rec_len;
@@ -1384,6 +1689,10 @@ int ext2_create_file(ext2_fs_t *fs, uint32_t dir_ino, const char *name,
     else
         new_inode.i_mode = EXT2_S_IFREG | 0644u;
     new_inode.i_links_count = 1;
+    if ((fs->feature_incompat & EXT2_INCOMPAT_EXTENTS) && file_type != EXT2_FT_SYMLINK) {
+        new_inode.i_flags |= EXT2_EXTENTS_FL;
+        ext4_extent_init_root((uint8_t *)new_inode.i_block);
+    }
     ext2_touch(&new_inode);
     if (ext2_write_inode(fs, new_ino, &new_inode) < 0) {
         (void)ext2_free_inode(fs, new_ino);
@@ -1434,7 +1743,7 @@ int ext2_unlink(ext2_fs_t *fs, uint32_t dir_ino, const char *name)
      * 它没有任何数据块可回收；当成块指针去 free 会误伤别的文件。 */
     int fast_symlink = ((victim.i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK) &&
                        victim.i_blocks == 0;
-    if (!fast_symlink) (void)ext2_inode_release_all(fs, &victim);
+    if (!fast_symlink) (void)ext2_inode_release_all_ino(fs, victim_ino, &victim);
     if (ext2_inode_wipe(fs, victim_ino) < 0) return -EIO;
     return ext2_free_inode(fs, victim_ino) < 0 ? -EIO : 0;
 }
@@ -1467,20 +1776,38 @@ int ext2_truncate(ext2_fs_t *fs, uint32_t inode_num, uint32_t new_size)
         return ext2_write_inode(fs, inode_num, &inode) < 0 ? -EIO : 0;
     }
 
-    /* 缩小：extent inode 的树回收还没实现（ext4 布局本来就是只读挂载，
-     * 走不到这里；保留原有的"只改 i_size"降级行为）。 */
+    /* 缩小：支持 extent inode 截断与普通直接/间接块截断 */
     if (inode.i_flags & EXT2_EXTENTS_FL) {
+        if (new_size > 0 && (new_size % block_size) != 0) {
+            uint32_t tail_off = new_size % block_size;
+            uint32_t last = (new_size - 1) / block_size;
+            uint32_t phys_last = ext2_inode_block(fs, &inode, last);
+            if (phys_last && ext2_read_block(fs, phys_last, g_io_buf) == 0) {
+                memset(g_io_buf + tail_off, 0, block_size - tail_off);
+                (void)ext2_write_block(fs, phys_last, g_io_buf);
+            }
+        }
+        uint32_t keep = (new_size + block_size - 1) / block_size;
+        uint32_t old_blocks = (inode.i_size + block_size - 1) / block_size;
+        ext4_ext_ctx_t ectx;
+        ext4_extent_ops_t ops;
+        ext4_fill_ext_ops(&ectx, &ops, fs, inode_num, inode.i_generation);
+        uint32_t meta_freed = 0;
+        (void)ext4_extent_truncate_from(&ops, &ectx, (uint8_t *)inode.i_block,
+                                        block_size, keep, &meta_freed);
+        uint32_t data_freed = old_blocks > keep ? (old_blocks - keep) : 0;
+        uint32_t drop = (data_freed + meta_freed) * per512;
+        inode.i_blocks = (new_size == 0 || inode.i_blocks <= drop) ? 0 : (inode.i_blocks - drop);
         inode.i_size = new_size;
-        if (new_size == 0) inode.i_blocks = 0;
+        inode.i_mtime = ext2_now();
+        inode.i_ctime = inode.i_mtime;
         return ext2_write_inode(fs, inode_num, &inode) < 0 ? -EIO : 0;
     }
 
     uint32_t freed = 0;
     if (new_size == 0) {
-        freed += ext2_inode_release_all(fs, &inode);
+        freed += ext2_inode_release_all_ino(fs, inode_num, &inode);
     } else {
-        /* 末块尾部清零：truncate 到 1200 再扩回 3000，1200..3000 必须读成 0。
-         * ext2 不会自动擦除块内剩余字节，不显式清零就是旧数据泄漏。 */
         uint32_t tail_off = new_size % block_size;
         if (tail_off) {
             uint32_t last = (new_size - 1) / block_size;
@@ -1498,7 +1825,7 @@ int ext2_truncate(ext2_fs_t *fs, uint32_t inode_num, uint32_t new_size)
             uint32_t phys = ext2_inode_block(fs, &inode, idx);
             if (!phys) continue;
             if (ext2_free_block(fs, phys) == 0) freed++;
-            if (ext2_inode_set_block(fs, &inode, idx, 0, 0) < 0) return -EIO;
+            if (ext2_inode_set_block_ino(fs, inode_num, &inode, idx, 0, 0) < 0) return -EIO;
         }
         uint32_t ind = inode.i_block[EXT2_IND_BLOCK];
         freed += ext2_prune_ind(fs, ind, 1, &ind);
@@ -1550,25 +1877,34 @@ int ext2_mkdir(ext2_fs_t *fs, uint32_t parent_ino, const char *name)
     uint32_t dot_real = (uint32_t)(sizeof(ext2_dir_entry_t) + 1u + 3u) & ~3u;
     dot->rec_len = (uint16_t)dot_real;
 
+    uint32_t dir_limit = (fs->has_metadata_csum && fs->block_size > 24u)
+                             ? (fs->block_size - 12u) : fs->block_size;
     ext2_dir_entry_t *dotdot = (ext2_dir_entry_t *)(void *)(g_io_buf + dot_real);
     dotdot->inode = parent_ino;
     ext2_dirent_set_name(fs, dotdot, "..", 2, EXT2_FT_DIR);
-    dotdot->rec_len = (uint16_t)(fs->block_size - dot_real);
-
-    if (ext2_write_block(fs, data_blk, g_io_buf) < 0) {
-        (void)ext2_free_block(fs, data_blk);
-        (void)ext2_free_inode(fs, new_ino);
-        return -EIO;
-    }
+    dotdot->rec_len = (uint16_t)(dir_limit - dot_real);
 
     ext2_inode_t new_inode;
     memset(&new_inode, 0, sizeof(new_inode));
     new_inode.i_mode = EXT2_S_IFDIR | 0755u;
     new_inode.i_links_count = 2;               /* "." + 父目录里的引用 */
-    new_inode.i_block[0] = data_blk;
+    if (fs->feature_incompat & EXT2_INCOMPAT_EXTENTS) {
+        new_inode.i_flags |= EXT2_EXTENTS_FL;
+        ext4_extent_init_root((uint8_t *)new_inode.i_block);
+        (void)ext2_inode_set_block_ino(fs, new_ino, &new_inode, 0, data_blk, NULL);
+    } else {
+        new_inode.i_block[0] = data_blk;
+    }
     new_inode.i_size = fs->block_size;         /* 目录尺寸必须块对齐 */
     new_inode.i_blocks = fs->block_size / 512;
     ext2_touch(&new_inode);
+
+    ext4_sign_dir_blk(fs, new_ino, &new_inode, g_io_buf);
+    if (ext2_write_block(fs, data_blk, g_io_buf) < 0) {
+        (void)ext2_free_block(fs, data_blk);
+        (void)ext2_free_inode(fs, new_ino);
+        return -EIO;
+    }
     if (ext2_write_inode(fs, new_ino, &new_inode) < 0) {
         (void)ext2_free_block(fs, data_blk);
         (void)ext2_free_inode(fs, new_ino);
@@ -1615,7 +1951,7 @@ int ext2_rmdir(ext2_fs_t *fs, uint32_t dir_ino, const char *name)
     int r = ext2_dir_remove(fs, dir_ino, &dir, name, 0);
     if (r < 0) return r;
 
-    (void)ext2_inode_release_all(fs, &victim);
+    (void)ext2_inode_release_all_ino(fs, victim_ino, &victim);
     if (ext2_inode_wipe(fs, victim_ino) < 0) return -EIO;
     if (ext2_free_inode(fs, victim_ino) < 0) return -EIO;
     (void)ext2_bgd_add_used_dirs(fs, victim_ino, -1);
@@ -1688,7 +2024,7 @@ int ext2_rename(ext2_fs_t *fs, uint32_t old_dir, const char *old_name,
 
         int r = ext2_dir_remove(fs, new_dir, &new_parent, new_name, 0);
         if (r < 0) return r;
-        (void)ext2_inode_release_all(fs, &tgt);
+        (void)ext2_inode_release_all_ino(fs, tgt_ino, &tgt);
         if (ext2_inode_wipe(fs, tgt_ino) < 0) return -EIO;
         if (ext2_free_inode(fs, tgt_ino) < 0) return -EIO;
         if (tgt_is_dir) {
@@ -1709,7 +2045,7 @@ int ext2_rename(ext2_fs_t *fs, uint32_t old_dir, const char *old_name,
          * 否则 e2fsck 报 "ref count is N, should be M"。 */
         ext2_inode_t moved;
         if (ext2_read_inode(fs, src_ino, &moved) == 0) {
-            (void)ext2_dir_repoint(fs, &moved, "..", new_dir);
+            (void)ext2_dir_repoint(fs, src_ino, &moved, "..", new_dir);
             moved.i_mtime = ext2_now();
             moved.i_ctime = moved.i_mtime;
             (void)ext2_write_inode(fs, src_ino, &moved);
@@ -1769,7 +2105,13 @@ int ext2_symlink(ext2_fs_t *fs, uint32_t dir_ino, const char *name,
             (void)ext2_unlink(fs, dir_ino, name);
             return -EIO;
         }
-        inode.i_block[0] = blk;
+        if (fs->feature_incompat & EXT2_INCOMPAT_EXTENTS) {
+            inode.i_flags |= EXT2_EXTENTS_FL;
+            ext4_extent_init_root((uint8_t *)inode.i_block);
+            (void)ext2_inode_set_block_ino(fs, (uint32_t)ino, &inode, 0, blk, NULL);
+        } else {
+            inode.i_block[0] = blk;
+        }
         inode.i_blocks = fs->block_size / 512;
     }
     inode.i_mtime = ext2_now();
@@ -1791,9 +2133,329 @@ int ext2_readlink(ext2_fs_t *fs, const ext2_inode_t *inode, char *buf,
         memcpy(buf, (const uint8_t *)inode->i_block, length);
         return (int)length;
     }
-    if (!inode->i_block[0]) return -EIO;
+    ext2_inode_t copy = *inode;
+    uint32_t blk = ext2_inode_block(fs, &copy, 0);
+    if (!blk) return -EIO;
     if (fs->block_size > sizeof(g_io_buf)) return -EINVAL;
-    if (ext2_read_block(fs, inode->i_block[0], g_io_buf) < 0) return -EIO;
+    if (ext2_read_block(fs, blk, g_io_buf) < 0) return -EIO;
     memcpy(buf, g_io_buf, length);
     return (int)length;
+}
+
+static void ext2_bm_set(uint8_t *bm, uint32_t bit) {
+    bm[bit >> 3] |= (uint8_t)(1U << (bit & 7U));
+}
+
+static int ext2_write_raw_block(uint32_t partition_lba, uint32_t blk,
+                                const uint8_t *buf) {
+    return block_write_sectors(partition_lba + blk * 8U, buf, 8U) == 0 ? 0 : -1;
+}
+
+static void ext24_fmt_set_ino_extent(ext2_inode_t *ino, uint32_t blk) {
+    ino->i_flags |= EXT2_EXTENTS_FL;
+    uint8_t eb[60] __attribute__((aligned(4)));
+    ext4_extent_init_root(eb);
+    uint16_t *p16 = (uint16_t *)(void *)eb;
+    uint32_t *p32 = (uint32_t *)(void *)eb;
+    p16[1] = 1U;     /* eh_entries = 1 */
+    p32[3] = 0U;     /* ee_block = 0 */
+    p16[8] = 1U;     /* ee_len = 1 */
+    p16[9] = 0U;     /* ee_start_hi = 0 */
+    p32[5] = blk;    /* ee_start_lo = blk */
+    memcpy(&ino->i_block[0], eb, sizeof(eb));
+}
+
+static void ext24_fmt_sign_inode(uint8_t *raw, uint32_t ino_sz, uint32_t seed,
+                                 uint32_t ino_num, const ext2_inode_t *ino) {
+    memcpy(raw, ino, sizeof(*ino));
+    uint16_t extra = 32U;
+    memcpy(raw + 0x80U, &extra, 2);
+    raw[0x7C] = 0; raw[0x7D] = 0;
+    raw[0x82] = 0; raw[0x83] = 0;
+    uint32_t s = hbos_crc32c_raw(seed, &ino_num, 4);
+    uint32_t g0 = 0;
+    s = hbos_crc32c_raw(s, &g0, 4);
+    uint32_t c = hbos_crc32c_raw(s, raw, ino_sz);
+    raw[0x7C] = (uint8_t)(c & 0xFFu);
+    raw[0x7D] = (uint8_t)((c >> 8) & 0xFFu);
+    raw[0x82] = (uint8_t)((c >> 16) & 0xFFu);
+    raw[0x83] = (uint8_t)((c >> 24) & 0xFFu);
+}
+
+static int ext24_format_impl(uint32_t partition_lba, uint32_t total_sectors,
+                             const char *volume_label, int is_ext4)
+{
+    if (total_sectors < 1024U) return -EINVAL;
+    uint32_t total_blocks = total_sectors / 8U;
+    const uint32_t blocks_per_group = 32768U;
+    const uint32_t desc_sz = is_ext4 ? 64U : (uint32_t)sizeof(ext2_bgd_t);
+    const uint32_t ino_sz  = is_ext4 ? 256U : 128U;
+
+    uint32_t num_groups = (total_blocks + blocks_per_group - 1U) / blocks_per_group;
+    if (num_groups == 0) return -EINVAL;
+
+    uint32_t bgdt_blocks = (num_groups * desc_sz + 4095U) / 4096U;
+    uint32_t grp_avg = total_blocks / num_groups;
+    uint32_t ipg = (grp_avg / 4U) & ~31U;
+    if (ipg < 128U) ipg = 128U;
+    if (ipg > 8192U) ipg = 8192U;
+    uint32_t itbl_blocks = (ipg * ino_sz) / 4096U;
+    uint32_t meta_per_group = 1U + bgdt_blocks + 2U + itbl_blocks;
+
+    if (num_groups > 1U) {
+        uint32_t tail_blocks = total_blocks - (num_groups - 1U) * blocks_per_group;
+        if (tail_blocks < meta_per_group + 8U) {
+            num_groups--;
+            total_blocks = num_groups * blocks_per_group;
+            bgdt_blocks = (num_groups * desc_sz + 4095U) / 4096U;
+            meta_per_group = 1U + bgdt_blocks + 2U + itbl_blocks;
+        }
+    }
+    if (total_blocks <= meta_per_group + 8U) return -ENOSPC;
+
+    uint32_t root_blk = meta_per_group;
+    uint32_t lf_blk = meta_per_group + 1U;
+    uint32_t now = ext2_now();
+    if (!now) now = 1700000000U;
+
+    uint64_t total_free_blocks = 0;
+    for (uint32_t g = 0; g < num_groups; g++) {
+        uint32_t g_start = g * blocks_per_group;
+        uint32_t g_blocks = (g + 1U < num_groups) ? blocks_per_group
+                                                : (total_blocks - g_start);
+        uint32_t used = (g == 0) ? (meta_per_group + 2U) : meta_per_group;
+        total_free_blocks += (g_blocks - used);
+    }
+    uint32_t total_inodes = num_groups * ipg;
+    uint32_t total_free_inodes = total_inodes - 11U;
+
+    if (bgdt_blocks > 1U) return -ENOSPC;
+    uint8_t bgdt_buf[4096];
+    memset(bgdt_buf, 0, sizeof(bgdt_buf));
+
+    ext2_superblock_t sb;
+    memset(&sb, 0, sizeof(sb));
+    sb.s_inodes_count = total_inodes;
+    sb.s_blocks_count = total_blocks;
+    sb.s_r_blocks_count = 0;
+    sb.s_free_blocks_count = (uint32_t)total_free_blocks;
+    sb.s_free_inodes_count = total_free_inodes;
+    sb.s_first_data_block = 0;
+    sb.s_log_block_size = 2U;
+    sb.s_log_frag_size = 2U;
+    sb.s_blocks_per_group = blocks_per_group;
+    sb.s_frags_per_group = blocks_per_group;
+    sb.s_inodes_per_group = ipg;
+    sb.s_mtime = 0;
+    sb.s_wtime = now;
+    sb.s_mnt_count = 0;
+    sb.s_max_mnt_count = 0xFFFFU;
+    sb.s_magic = EXT2_SIGNATURE;
+    sb.s_state = EXT2_VALID_FS;
+    sb.s_errors = 1U;
+    sb.s_rev_level = 1U;
+    sb.s_lastcheck = now;
+    sb.s_first_ino = 11U;
+    sb.s_inode_size = (uint16_t)ino_sz;
+    sb.s_feature_incompat = EXT2_INCOMPAT_FILETYPE;
+    if (is_ext4) {
+        sb.s_feature_incompat |= EXT2_INCOMPAT_EXTENTS | EXT2_INCOMPAT_64BIT;
+        sb.s_feature_ro_compat = EXT2_RO_COMPAT_HUGE_FILE |
+                                 EXT2_RO_COMPAT_DIR_NLINK |
+                                 EXT2_RO_COMPAT_EXTRA_ISIZE |
+                                 EXT2_RO_COMPAT_METADATA_CSUM;
+    }
+    for (uint32_t i = 0; i < 16U; i++)
+        sb.s_uuid[i] = (uint8_t)((now >> ((i & 3U) * 8U)) ^ (0xA5U + i * 17U));
+    sb.s_uuid[6] = (sb.s_uuid[6] & 0x0FU) | 0x40U;
+    sb.s_uuid[8] = (sb.s_uuid[8] & 0x3FU) | 0x80U;
+    if (volume_label && volume_label[0]) {
+        for (uint32_t i = 0; i < 16U && volume_label[i]; i++)
+            sb.s_volume_name[i] = (uint8_t)volume_label[i];
+    }
+
+    uint32_t csum_seed = hbos_crc32c_raw(0xFFFFFFFFu, sb.s_uuid, 16);
+    uint8_t blk_buf[4096];
+
+    for (uint32_t g = 0; g < num_groups; g++) {
+        uint32_t g_start = g * blocks_per_group;
+        uint32_t g_blocks = (g + 1U < num_groups) ? blocks_per_group
+                                                : (total_blocks - g_start);
+        uint32_t used = (g == 0) ? (meta_per_group + 2U) : meta_per_group;
+        uint8_t *raw = bgdt_buf + g * desc_sz;
+        ext2_bgd_t bgd;
+        memset(&bgd, 0, sizeof(bgd));
+        bgd.bg_block_bitmap = g_start + 1U + bgdt_blocks;
+        bgd.bg_inode_bitmap = g_start + 2U + bgdt_blocks;
+        bgd.bg_inode_table = g_start + 3U + bgdt_blocks;
+        bgd.bg_free_blocks_count = (uint16_t)(g_blocks - used);
+        bgd.bg_free_inodes_count = (uint16_t)((g == 0) ? (ipg - 11U) : ipg);
+        bgd.bg_used_dirs_count = (uint16_t)((g == 0) ? 2U : 0U);
+        memcpy(raw, &bgd, sizeof(bgd));
+
+        if (is_ext4) {
+            memset(blk_buf, 0, sizeof(blk_buf));
+            for (uint32_t b = 0; b < used; b++) ext2_bm_set(blk_buf, b);
+            for (uint32_t b = g_blocks; b < blocks_per_group; b++) ext2_bm_set(blk_buf, b);
+            uint32_t bc = hbos_crc32c_raw(csum_seed, blk_buf, blocks_per_group / 8U);
+            raw[0x18] = (uint8_t)(bc & 0xFFu);
+            raw[0x19] = (uint8_t)((bc >> 8) & 0xFFu);
+            raw[0x38] = (uint8_t)((bc >> 16) & 0xFFu);
+            raw[0x39] = (uint8_t)((bc >> 24) & 0xFFu);
+
+            memset(blk_buf, 0, sizeof(blk_buf));
+            if (g == 0) {
+                for (uint32_t i = 0; i < 11U; i++) ext2_bm_set(blk_buf, i);
+            }
+            for (uint32_t i = ipg; i < blocks_per_group; i++) ext2_bm_set(blk_buf, i);
+            uint32_t ic = hbos_crc32c_raw(csum_seed, blk_buf, ipg / 8U);
+            raw[0x1A] = (uint8_t)(ic & 0xFFu);
+            raw[0x1B] = (uint8_t)((ic >> 8) & 0xFFu);
+            raw[0x3A] = (uint8_t)((ic >> 16) & 0xFFu);
+            raw[0x3B] = (uint8_t)((ic >> 24) & 0xFFu);
+
+            raw[0x1E] = 0; raw[0x1F] = 0;
+            uint32_t gc = hbos_crc32c_raw(csum_seed, &g, 4);
+            gc = hbos_crc32c_raw(gc, raw, 64U);
+            raw[0x1E] = (uint8_t)(gc & 0xFFu);
+            raw[0x1F] = (uint8_t)((gc >> 8) & 0xFFu);
+        }
+    }
+
+    for (uint32_t g = 0; g < num_groups; g++) {
+        uint32_t g_start = g * blocks_per_group;
+        uint32_t g_blocks = (g + 1U < num_groups) ? blocks_per_group
+                                                : (total_blocks - g_start);
+        uint32_t used = (g == 0) ? (meta_per_group + 2U) : meta_per_group;
+        ext2_bgd_t bgd;
+        memcpy(&bgd, bgdt_buf + g * desc_sz, sizeof(bgd));
+
+        sb.s_block_group_nr = (uint16_t)g;
+        memset(blk_buf, 0, sizeof(blk_buf));
+        uint8_t *sb_dst = blk_buf + (g == 0 ? 1024U : 0U);
+        memcpy(sb_dst, &sb, sizeof(sb));
+        if (is_ext4) {
+            uint16_t d16 = 64U, ex16 = 32U;
+            uint32_t lpf = 11U;
+            memcpy(sb_dst + 0xFEU, &d16, 2);
+            memcpy(sb_dst + 0x15CU, &ex16, 2);
+            memcpy(sb_dst + 0x15EU, &ex16, 2);
+            sb_dst[0x175U] = 1U;
+            memcpy(sb_dst + 0x268U, &lpf, 4);
+            uint32_t sc = hbos_crc32c_raw(0xFFFFFFFFu, sb_dst, 0x3FCU);
+            memcpy(sb_dst + 0x3FCU, &sc, 4);
+        }
+        if (ext2_write_raw_block(partition_lba, g_start, blk_buf) < 0) return -EIO;
+        if (ext2_write_raw_block(partition_lba, g_start + 1U, bgdt_buf) < 0) return -EIO;
+
+        memset(blk_buf, 0, sizeof(blk_buf));
+        for (uint32_t b = 0; b < used; b++) ext2_bm_set(blk_buf, b);
+        for (uint32_t b = g_blocks; b < blocks_per_group; b++) ext2_bm_set(blk_buf, b);
+        if (ext2_write_raw_block(partition_lba, bgd.bg_block_bitmap, blk_buf) < 0)
+            return -EIO;
+
+        memset(blk_buf, 0, sizeof(blk_buf));
+        if (g == 0) {
+            for (uint32_t i = 0; i < 11U; i++) ext2_bm_set(blk_buf, i);
+        }
+        for (uint32_t i = ipg; i < blocks_per_group; i++) ext2_bm_set(blk_buf, i);
+        if (ext2_write_raw_block(partition_lba, bgd.bg_inode_bitmap, blk_buf) < 0)
+            return -EIO;
+
+        memset(blk_buf, 0, sizeof(blk_buf));
+        for (uint32_t t = 0; t < itbl_blocks; t++) {
+            if (g == 0 && t == 0) {
+                ext2_inode_t root_ino, lf_ino;
+                memset(&root_ino, 0, sizeof(root_ino));
+                root_ino.i_mode = EXT2_S_IFDIR | 0755U;
+                root_ino.i_size = 4096U;
+                root_ino.i_atime = root_ino.i_ctime = root_ino.i_mtime = now;
+                root_ino.i_links_count = 3U;
+                root_ino.i_blocks = 8U;
+                if (is_ext4) ext24_fmt_set_ino_extent(&root_ino, root_blk);
+                else         root_ino.i_block[0] = root_blk;
+
+                memset(&lf_ino, 0, sizeof(lf_ino));
+                lf_ino.i_mode = EXT2_S_IFDIR | 0700U;
+                lf_ino.i_size = 4096U;
+                lf_ino.i_atime = lf_ino.i_ctime = lf_ino.i_mtime = now;
+                lf_ino.i_links_count = 2U;
+                lf_ino.i_blocks = 8U;
+                if (is_ext4) ext24_fmt_set_ino_extent(&lf_ino, lf_blk);
+                else         lf_ino.i_block[0] = lf_blk;
+
+                if (is_ext4) {
+                    ext24_fmt_sign_inode(blk_buf + 1U * ino_sz, ino_sz, csum_seed, 2U, &root_ino);
+                    ext24_fmt_sign_inode(blk_buf + 10U * ino_sz, ino_sz, csum_seed, 11U, &lf_ino);
+                } else {
+                    memcpy(blk_buf + 1U * 128U, &root_ino, sizeof(root_ino));
+                    memcpy(blk_buf + 10U * 128U, &lf_ino, sizeof(lf_ino));
+                }
+            }
+            if (ext2_write_raw_block(partition_lba, bgd.bg_inode_table + t, blk_buf) < 0)
+                return -EIO;
+            if (g == 0 && t == 0) memset(blk_buf, 0, sizeof(blk_buf));
+        }
+    }
+
+    uint32_t dlim = is_ext4 ? (4096U - 12U) : 4096U;
+
+    /* Root directory entries: . , .. , lost+found */
+    memset(blk_buf, 0, sizeof(blk_buf));
+    ext2_dir_entry_t *de = (ext2_dir_entry_t *)blk_buf;
+    de->inode = 2U; de->rec_len = 12U; de->name_len = 1U; de->file_type = EXT2_FT_DIR;
+    de->name[0] = '.';
+    de = (ext2_dir_entry_t *)(blk_buf + 12U);
+    de->inode = 2U; de->rec_len = 12U; de->name_len = 2U; de->file_type = EXT2_FT_DIR;
+    de->name[0] = '.'; de->name[1] = '.';
+    de = (ext2_dir_entry_t *)(blk_buf + 24U);
+    de->inode = 11U; de->rec_len = (uint16_t)(dlim - 24U);
+    de->name_len = 10U; de->file_type = EXT2_FT_DIR;
+    memcpy(de->name, "lost+found", 10U);
+    if (is_ext4) {
+        ext2_dir_entry_t *tail = (ext2_dir_entry_t *)(blk_buf + dlim);
+        tail->inode = 0U; tail->rec_len = 12U; tail->name_len = 0U; tail->file_type = 0xDEu;
+        uint32_t ino2 = 2U, g0 = 0U;
+        uint32_t c = hbos_crc32c_raw(csum_seed, &ino2, 4);
+        c = hbos_crc32c_raw(c, &g0, 4);
+        c = hbos_crc32c_raw(c, blk_buf, dlim);
+        memcpy(blk_buf + 4092U, &c, 4);
+    }
+    if (ext2_write_raw_block(partition_lba, root_blk, blk_buf) < 0) return -EIO;
+
+    /* lost+found entries: . , .. */
+    memset(blk_buf, 0, sizeof(blk_buf));
+    de = (ext2_dir_entry_t *)blk_buf;
+    de->inode = 11U; de->rec_len = 12U; de->name_len = 1U; de->file_type = EXT2_FT_DIR;
+    de->name[0] = '.';
+    de = (ext2_dir_entry_t *)(blk_buf + 12U);
+    de->inode = 2U; de->rec_len = (uint16_t)(dlim - 12U);
+    de->name_len = 2U; de->file_type = EXT2_FT_DIR;
+    de->name[0] = '.'; de->name[1] = '.';
+    if (is_ext4) {
+        ext2_dir_entry_t *tail = (ext2_dir_entry_t *)(blk_buf + dlim);
+        tail->inode = 0U; tail->rec_len = 12U; tail->name_len = 0U; tail->file_type = 0xDEu;
+        uint32_t ino11 = 11U, g0 = 0U;
+        uint32_t c = hbos_crc32c_raw(csum_seed, &ino11, 4);
+        c = hbos_crc32c_raw(c, &g0, 4);
+        c = hbos_crc32c_raw(c, blk_buf, dlim);
+        memcpy(blk_buf + 4092U, &c, 4);
+    }
+    if (ext2_write_raw_block(partition_lba, lf_blk, blk_buf) < 0) return -EIO;
+
+    memset(g_ind_slot_block, 0, sizeof(g_ind_slot_block));
+    ext2_bcache_invalidate_part(partition_lba);
+    return 0;
+}
+
+int ext2_format(uint32_t partition_lba, uint32_t total_sectors,
+                const char *volume_label)
+{
+    return ext24_format_impl(partition_lba, total_sectors, volume_label, 0);
+}
+
+int ext4_format(uint32_t partition_lba, uint32_t total_sectors,
+                const char *volume_label)
+{
+    return ext24_format_impl(partition_lba, total_sectors, volume_label, 1);
 }
