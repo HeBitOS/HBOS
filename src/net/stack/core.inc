@@ -5,6 +5,7 @@
  */
 
 #include "net.h"
+#include "core/pmm.h"
 #include "https.h"
 #include "vfs.h"
 #include "net_virtio.h"
@@ -17,6 +18,7 @@
 
 extern void console_puts(const char *s);
 extern void console_putchar(char c);
+extern void linux_compat_epoll_notify(void);
 
 /** @brief 诊断用十进制打印（net.c 内部使用，避免依赖 tools 层） */
 void net_diag_udec(uint64_t v) {

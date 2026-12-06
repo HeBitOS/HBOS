@@ -8,7 +8,7 @@ void linux_net_accept_queue_init(linux_net_accept_queue_t *queue) {
 }
 
 void linux_net_accept_queue_set_limit(linux_net_accept_queue_t *queue,
-                                      uint8_t limit) {
+                                      uint16_t limit) {
     if (!queue) return;
     if (limit == 0) limit = 1;
     if (limit > LINUX_NET_ACCEPT_QUEUE_CAPACITY)
@@ -18,16 +18,16 @@ void linux_net_accept_queue_set_limit(linux_net_accept_queue_t *queue,
     spinlock_release(&queue->lock);
 }
 
-uint8_t linux_net_accept_queue_count(linux_net_accept_queue_t *queue) {
+uint16_t linux_net_accept_queue_count(linux_net_accept_queue_t *queue) {
     if (!queue) return 0;
     spinlock_acquire(&queue->lock);
-    uint8_t count = queue->count;
+    uint16_t count = queue->count;
     spinlock_release(&queue->lock);
     return count;
 }
 
 int linux_net_accept_queue_push(linux_net_accept_queue_t *queue,
-                                uint8_t slot) {
+                                uint16_t slot) {
     if (!queue) return -1;
     spinlock_acquire(&queue->lock);
     if (queue->count >= queue->limit) {
@@ -35,15 +35,15 @@ int linux_net_accept_queue_push(linux_net_accept_queue_t *queue,
         return -1;
     }
     queue->entries[queue->write] = slot;
-    queue->write = (uint8_t)((queue->write + 1) %
-                              LINUX_NET_ACCEPT_QUEUE_CAPACITY);
+    queue->write = (uint16_t)((queue->write + 1U) %
+                               LINUX_NET_ACCEPT_QUEUE_CAPACITY);
     queue->count++;
     spinlock_release(&queue->lock);
     return 0;
 }
 
 int linux_net_accept_queue_pop(linux_net_accept_queue_t *queue,
-                               uint8_t *slot) {
+                               uint16_t *slot) {
     if (!queue || !slot) return -1;
     spinlock_acquire(&queue->lock);
     if (!queue->count) {
@@ -51,8 +51,8 @@ int linux_net_accept_queue_pop(linux_net_accept_queue_t *queue,
         return -1;
     }
     *slot = queue->entries[queue->read];
-    queue->read = (uint8_t)((queue->read + 1) %
-                             LINUX_NET_ACCEPT_QUEUE_CAPACITY);
+    queue->read = (uint16_t)((queue->read + 1U) %
+                              LINUX_NET_ACCEPT_QUEUE_CAPACITY);
     queue->count--;
     spinlock_release(&queue->lock);
     return 0;

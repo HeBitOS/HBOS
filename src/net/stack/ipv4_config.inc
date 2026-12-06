@@ -298,8 +298,17 @@ static int dns_cb(const uint8_t *pkt, uint16_t len, void *arg) {
         pos += 5;
     }
     for (uint16_t a = 0; a < an && pos + 12 <= dns_len; a++) {
-        if ((dns[pos] & 0xC0) == 0xC0) pos += 2;
-        else { while (pos < dns_len && dns[pos]) pos += dns[pos] + 1; pos++; }
+        while (pos < dns_len) {
+            uint8_t lb = dns[pos++];
+            if (!lb) break;
+            if ((lb & 0xC0U) == 0xC0U) {
+                if (pos >= dns_len) return 0;
+                pos++;
+                break;
+            }
+            if ((lb & 0xC0U) || pos + lb > dns_len) return 0;
+            pos += lb;
+        }
         if (pos + 10 > dns_len) return 0;
         uint16_t type = ntohs(*(const uint16_t *)(dns + pos)); pos += 2;
         uint16_t record_class =
@@ -927,8 +936,11 @@ int net_dns_resolve(const char *name, uint32_t *out_ip) {
         }
     }
     if (!primary.dhcp_ok || net_dns_doh_resolve(name, out_ip) < 0) {
-        set_error(status == 0 ? "synthetic DNS answer; DoH fallback failed" :
-                                "DNS and DoH lookup failed");
+        if (status == 0) {
+            set_error("ok");
+            return 0;
+        }
+        set_error("DNS and DoH lookup failed");
         return -1;
     }
     console_puts("[DNS-DOH] secure fallback success\n");

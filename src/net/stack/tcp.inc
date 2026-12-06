@@ -1,4 +1,8 @@
-#define NET_TCP_CONNS 64
+#define NET_TCP_CONNS 128
+
+static inline size_t tcp_rxbuf_pages(void) {
+    return (NET_TCP_RXBUF_SIZE + 4095U) / 4096U;
+}
 
 typedef struct {
     bool used;                     /**< 槽是否被占用 */
@@ -18,7 +22,7 @@ typedef struct {
     uint16_t dport;                /**< 对端端口 */
     uint32_t seq;                  /**< 本端发送序列号（下一个要发的） */
     uint32_t ack;                  /**< 期望接收的对端序列号 */
-    uint8_t rx_buf[NET_TCP_RXBUF_SIZE]; /**< 该连接接收缓冲（环形，见 rx_head） */
+    uint8_t *rx_buf;               /**< 按需向 PMM 申请的 32 KiB 环形接收缓冲 */
     uint32_t rx_len;               /**< 缓冲中未读字节数 */
     /**
      * @brief 环形接收缓冲的读起点（0..NET_TCP_RXBUF_SIZE-1）。
@@ -61,6 +65,7 @@ static uint16_t tcp_conn_window(const tcp_conn_t *c) {
  * @return 实际收下的字节数（≤ len）
  */
 static uint32_t tcp_conn_append(tcp_conn_t *c, const uint8_t *data, uint32_t len) {
+    if (!c || !c->rx_buf) return 0;
     uint32_t space = NET_TCP_RXBUF_SIZE - c->rx_len;
     if (len > space) len = space;
     if (!len) return 0;
@@ -79,6 +84,7 @@ static uint32_t tcp_conn_append(tcp_conn_t *c, const uint8_t *data, uint32_t len
  * @return 实际取出的字节数（≤ cap）
  */
 static uint32_t tcp_conn_read(tcp_conn_t *c, uint8_t *buf, uint32_t cap) {
+    if (!c || !c->rx_buf) return 0;
     uint32_t count = c->rx_len;
     if (count > cap) count = cap;
     if (!count) return 0;
@@ -109,29 +115,40 @@ static void tcp_conn_table_unlock_irqrestore(uint64_t flags) {
 
 static int tcp_conn_table_finish(uint64_t flags, int result) {
     tcp_conn_table_unlock_irqrestore(flags);
+    if (result) linux_compat_epoll_notify();
     return result;
 }
 
 /* 找一个空闲槽，找不到返回 -1 */
 static int tcp_conn_alloc(void) {
+    size_t pages = tcp_rxbuf_pages();
+    uint64_t phys = pmm_alloc_blocks(pages);
+    if (!phys) return -1;
     uint64_t irq = tcp_conn_table_lock_irqsave();
     for (int i = 0; i < NET_TCP_CONNS; i++) {
         if (!tcp_conns[i].used) {
             memset(&tcp_conns[i], 0, sizeof(tcp_conns[i]));
             tcp_conns[i].used = true;
+            tcp_conns[i].rx_buf = (uint8_t *)(uintptr_t)phys;
             tcp_conn_table_unlock_irqrestore(irq);
             return i;
         }
     }
     tcp_conn_table_unlock_irqrestore(irq);
+    pmm_free_blocks(phys, pages);
     return -1;
 }
 
 static void tcp_conn_free(int slot) {
+    uint8_t *rx = NULL;
     uint64_t irq = tcp_conn_table_lock_irqsave();
-    if (slot >= 0 && slot < NET_TCP_CONNS)
+    if (slot >= 0 && slot < NET_TCP_CONNS) {
+        rx = tcp_conns[slot].rx_buf;
+        tcp_conns[slot].rx_buf = NULL;
         tcp_conns[slot].used = false;
+    }
     tcp_conn_table_unlock_irqrestore(irq);
+    if (rx) pmm_free_blocks((uint64_t)(uintptr_t)rx, tcp_rxbuf_pages());
 }
 
 static int  tcp_dispatch_cb(const uint8_t *pkt, uint16_t len, void *arg);
@@ -211,11 +228,15 @@ static int tcp_dispatch_cb(const uint8_t *pkt, uint16_t len, void *arg) {
     if (!c) {
         tcp_conn_table_unlock_irqrestore(irq);
         if (tcp_accept_ingress(pkt, len)) return 0;
+        if (!(tcp->flags & 0x04)) {
+            send_tcp(eth->src, ip->src, dport, sport,
+                     ntohl(tcp->ack), 0, 0x04, 0, 0, 0);
+        }
         /* 诊断：这条 TCP 段没能匹配到任何连接槽 —— 服务端回的数据可能就
          * 在这里被静默丢弃了（例如端口/对端不匹配、槽已被释放）。
          * Chromium 的 TLS 握手要收 ServerHello，丢了就永远等不到。 */
         static int nomatch_dbg;
-        if (nomatch_dbg < 12) {
+        if (0 && nomatch_dbg < 12) {
             nomatch_dbg++;
             console_puts("[TCP-NOMATCH] from ");
             net_diag_udec((uint64_t)ntohl(ip->src));
@@ -273,8 +294,8 @@ static int tcp_dispatch_cb(const uint8_t *pkt, uint16_t len, void *arg) {
         __atomic_fetch_add(&c->out_seq, 1, __ATOMIC_RELEASE);
         return tcp_conn_table_finish(irq, 1);
     }
+#if 0
     {
-        /* 诊断：每条连接收到的 TCP 段（标志/数据长度），确认服务端是否回应。 */
         static int in_dbg;
         if (in_dbg < 16 && c->dport == 443) {
             in_dbg++;
@@ -293,6 +314,7 @@ static int tcp_dispatch_cb(const uint8_t *pkt, uint16_t len, void *arg) {
             console_puts("\n");
         }
     }
+#endif
     if ((c->connecting && (flags & 0x12) == 0x12 && !c->synack)) {
         static int sa_dbg;
         if (sa_dbg < 10) {
@@ -592,6 +614,7 @@ int net_tcp_finish_connect(net_tcp_conn_t *conn) {
         tcp_conn_table_unlock_irqrestore(irq);
         return -1;
     }
+#if 0
     {
         static int fin_ok_dbg;
         if (fin_ok_dbg < 10) {
@@ -601,6 +624,7 @@ int net_tcp_finish_connect(net_tcp_conn_t *conn) {
             console_puts("\n");
         }
     }
+#endif
     c->win_adv = packet.window;
     c->connecting = 0;
     c->open = true;
@@ -666,26 +690,20 @@ int net_tcp_connect(uint32_t ip, uint16_t port, net_tcp_conn_t *conn) {
  * @param len 数据长度（不超过 TCP_MSS）
  * @return 0 成功，-1 失败
  */
+#define NET_TCP_BURST_MAX (8U * TCP_MSS)
 int net_tcp_send(net_tcp_conn_t *conn, const uint8_t *data, uint32_t len) {
-    /* 超过 MSS 的写入必须**分段发出**，而不是拒绝。
-     *
-     * 旧实现直接 `len > TCP_MSS -> bad tcp send`。而真实客户端一次 write()
-     * 经常远大于 1460 字节 —— 实测 Chromium 的 TLS ClientHello 是 1764 字节，
-     * 于是第一个握手包就被拒，连接建好也永远发不出数据，最终报
-     * ERR_CONNECTION_RESET（找了很多轮才定位到这里）。
-     * 递归只有一层：分段后每个 chunk <= MSS，不会再进这个分支。 */
-    if (conn && data && len > TCP_MSS) {
+    if (conn && data && len > NET_TCP_BURST_MAX) {
         uint32_t sent = 0;
         while (sent < len) {
             uint32_t chunk = len - sent;
-            if (chunk > TCP_MSS) chunk = TCP_MSS;
+            if (chunk > NET_TCP_BURST_MAX) chunk = NET_TCP_BURST_MAX;
             if (net_tcp_send(conn, data + sent, chunk) < 0)
                 return -1;
             sent += chunk;
         }
         return (int)sent;
     }
-    if (!conn || !data || len == 0 || len > TCP_MSS) {
+    if (!conn || !data || len == 0 || len > NET_TCP_BURST_MAX) {
         set_error("bad tcp send");
         return -1;
     }
@@ -730,43 +748,21 @@ int net_tcp_send(net_tcp_conn_t *conn, const uint8_t *data, uint32_t len) {
         packet.window = tcp_conn_window(c);
         memcpy(packet.mac, c->mac, sizeof(packet.mac));
         tcp_conn_table_unlock_irqrestore(irq);
-        {
-            /* 诊断：把发出的前 16 字节打出来，确认内容没被破坏。
-             * TLS ClientHello 应以 0x16 0x03 0x01 开头。 */
-            static int tx_bytes_dbg;
-            if (tx_bytes_dbg < 4) {
-                tx_bytes_dbg++;
-                console_puts("[TXBYTES] ");
-                for (uint32_t q = 0; q < 16 && q < len; q++) {
-                    const char *hx = "0123456789abcdef";
-                    console_putchar(hx[(data[q] >> 4) & 0xF]);
-                    console_putchar(hx[data[q] & 0xF]);
-                    console_putchar(' ');
-                }
-                console_puts("\n");
+        uint32_t off = 0;
+        int send_fail = 0;
+        while (off < len) {
+            uint32_t seg = len - off;
+            if (seg > TCP_MSS) seg = TCP_MSS;
+            uint8_t flags = (off + seg >= len) ? 0x18 : 0x10;
+            if (send_tcp(packet.mac, packet.peer, packet.sport, packet.dport,
+                         packet.seq + off, packet.ack, flags, packet.window,
+                         data + off, (uint16_t)seg) < 0) {
+                send_fail = 1;
+                break;
             }
+            off += seg;
         }
-        {
-            /* 诊断：打印**实际写进 TCP 头**的 seq/ack/len，以及连接标识，
-             * 用来核对我们发的序号与服务端确认的是否同一个连接。 */
-            static int txseq_dbg;
-            if (txseq_dbg < 10) {
-                txseq_dbg++;
-                console_puts("[TXSEQ] sport=");
-                net_diag_udec((uint64_t)packet.sport);
-                console_puts(" seq=");
-                net_diag_udec((uint64_t)packet.seq);
-                console_puts(" ack=");
-                net_diag_udec((uint64_t)packet.ack);
-                console_puts(" len=");
-                net_diag_udec((uint64_t)len);
-                console_puts("\n");
-            }
-        }
-        if (send_tcp(packet.mac, packet.peer, packet.sport, packet.dport,
-                     packet.seq, packet.ack, 0x18, packet.window,
-                     data, (uint16_t)len) < 0)
-            break;
+        if (send_fail) break;
         irq = tcp_conn_table_lock_irqsave();
         c = &tcp_conns[slot];
         if (c->used) c->win_adv = packet.window;
@@ -804,17 +800,6 @@ int net_tcp_send(net_tcp_conn_t *conn, const uint8_t *data, uint32_t len) {
         return -1;
     }
     c->seq += len;
-    {
-        static int tx_ok_dbg;
-        if (tx_ok_dbg < 12) {
-            tx_ok_dbg++;
-            console_puts("[TXOK] len=");
-            net_diag_udec((uint64_t)len);
-            console_puts(" seq=");
-            net_diag_udec((uint64_t)c->seq);
-            console_puts("\n");
-        }
-    }
     conn->seq = c->seq;
     conn->ack = c->ack;
     conn->rx_len = c->rx_len;
@@ -954,6 +939,7 @@ void net_tcp_close(net_tcp_conn_t *conn) {
                    ? conn->tcp_slot : -1;
     tcp_ack_packet_t packet;
     int send_fin = 0;
+    uint8_t *rx_to_free = NULL;
     if (slot >= 0) {
         uint64_t irq = tcp_conn_table_lock_irqsave();
         tcp_conn_t *c = &tcp_conns[slot];
@@ -969,6 +955,8 @@ void net_tcp_close(net_tcp_conn_t *conn) {
                 c->seq++;
                 send_fin = 1;
             }
+            rx_to_free = c->rx_buf;
+            c->rx_buf = NULL;
             c->used = false;
         }
         tcp_conn_table_unlock_irqrestore(irq);
@@ -982,17 +970,8 @@ void net_tcp_close(net_tcp_conn_t *conn) {
         packet.window = NET_TCP_RXBUF_SIZE;
         send_fin = 1;
     }
-    if (conn->dport == 443) {
-        static int close_dbg;
-        if (close_dbg < 20) {
-            close_dbg++;
-            console_puts("[TCP-CLOSE] sport=");
-            net_diag_udec(conn->sport);
-            console_puts(" slot=");
-            net_diag_udec(slot < 0 ? 999 : (uint64_t)slot);
-            console_putchar('\n');
-        }
-    }
+    if (rx_to_free)
+        pmm_free_blocks((uint64_t)(uintptr_t)rx_to_free, tcp_rxbuf_pages());
     if (send_fin) {
         send_tcp(packet.mac, packet.peer, packet.sport, packet.dport,
                  packet.seq, packet.ack, 0x11, packet.window, 0, 0);

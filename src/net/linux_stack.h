@@ -23,24 +23,24 @@
 
 /* Small kernel-side primitive shared by Linux socket and epoll adapters.
  * It keeps the accept queue's ownership and memory ordering in one module. */
-#define LINUX_NET_ACCEPT_QUEUE_CAPACITY 8
+#define LINUX_NET_ACCEPT_QUEUE_CAPACITY 128
 
 typedef struct {
     spinlock_t lock;
-    uint8_t entries[LINUX_NET_ACCEPT_QUEUE_CAPACITY];
-    uint8_t read;
-    uint8_t write;
-    uint8_t count;
-    uint8_t limit;
+    uint16_t entries[LINUX_NET_ACCEPT_QUEUE_CAPACITY];
+    uint16_t read;
+    uint16_t write;
+    uint16_t count;
+    uint16_t limit;
 } linux_net_accept_queue_t;
 
 void linux_net_accept_queue_init(linux_net_accept_queue_t *queue);
 void linux_net_accept_queue_set_limit(linux_net_accept_queue_t *queue,
-                                      uint8_t limit);
-uint8_t linux_net_accept_queue_count(linux_net_accept_queue_t *queue);
+                                      uint16_t limit);
+uint16_t linux_net_accept_queue_count(linux_net_accept_queue_t *queue);
 int linux_net_accept_queue_push(linux_net_accept_queue_t *queue,
-                                uint8_t slot);
+                                uint16_t slot);
 int linux_net_accept_queue_pop(linux_net_accept_queue_t *queue,
-                               uint8_t *slot);
+                               uint16_t *slot);
 
 #endif

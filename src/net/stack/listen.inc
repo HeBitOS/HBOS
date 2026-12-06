@@ -1,4 +1,4 @@
-#define TCP_PENDING_MAX 32
+#define TCP_PENDING_MAX 128
 
 /* 网卡驱动的 poll 循环（比如 e1000_poll）每处理完一个包，不管回调是不是
  * 真的"用上"了它，都会立刻把对应的 RX 描述符标记为空闲、可以被下一个
@@ -31,7 +31,7 @@ typedef struct {
 } tcp_pending_t;
 
 /* 多监听端口：内容引擎（Chromium 本地服务）常同时监听多个端口 */
-#define NET_LISTEN_MAX 8
+#define NET_LISTEN_MAX 32
 static uint16_t listen_ports[NET_LISTEN_MAX];
 static int listen_port_count;
 
@@ -124,7 +124,11 @@ static int tcp_accept_ingress(const uint8_t *pkt, uint16_t len) {
             return 1;
         }
         tcp_pending_t *p = &g_pending[slot];
-        if (p->syn_acked && !p->established) p->established = 1;
+        int became_est = 0;
+        if (p->syn_acked && !p->established) {
+            p->established = 1;
+            became_est = 1;
+        }
 
         /* 这个 ACK 可能捎带了数据（三次握手最后一个 ACK 和请求数据挤在
          * 一个包里，或者独立的数据包紧跟着到达、被这轮 poll 一起看到）
@@ -166,6 +170,7 @@ static int tcp_accept_ingress(const uint8_t *pkt, uint16_t len) {
             send_tcp(window_ack.mac, window_ack.peer, window_ack.sport,
                      window_ack.dport, window_ack.seq, window_ack.ack,
                      0x10, window_ack.window, 0, 0);
+        if (became_est) linux_compat_epoll_notify();
         return 1;
     }
 
@@ -188,13 +193,13 @@ static int accept_cb(const uint8_t *pkt, uint16_t len, void *arg) {
 }
 
 static int tcp_pending_flush_synacks(uint16_t port) {
-    tcp_ack_packet_t synacks[TCP_PENDING_MAX];
+    tcp_ack_packet_t synacks[32];
     int syn_count = 0;
     int established_found = 0;
     uint64_t irq = tcp_pending_lock_irqsave();
     for (int i = 0; i < TCP_PENDING_MAX; i++) {
         tcp_pending_t *p = &g_pending[i];
-        if (p->in_use && p->port == port && !p->syn_acked) {
+        if (p->in_use && p->port == port && !p->syn_acked && syn_count < 32) {
             p->isn = net_next_ephemeral_port();
             uint32_t stage_space = TCP_PENDING_STAGE_CAP - p->rx_stage_len;
             tcp_ack_packet_t *packet = &synacks[syn_count++];
@@ -269,13 +274,13 @@ int net_tcp_accept(uint16_t port, net_tcp_conn_t *conn,
     uint32_t elapsed = 0;
     int slot = -1;
     while (elapsed <= timeout_ms) {
-        tcp_ack_packet_t synacks[TCP_PENDING_MAX];
+        tcp_ack_packet_t synacks[32];
         int syn_count = 0;
         slot = -1;
         pending_irq = tcp_pending_lock_irqsave();
         for (int i = 0; i < TCP_PENDING_MAX; i++) {
             tcp_pending_t *p = &g_pending[i];
-            if (p->in_use && p->port == port && !p->syn_acked) {
+            if (p->in_use && p->port == port && !p->syn_acked && syn_count < 32) {
                 p->isn = net_next_ephemeral_port();
                 uint32_t stage_space = TCP_PENDING_STAGE_CAP - p->rx_stage_len;
                 tcp_ack_packet_t *packet = &synacks[syn_count++];
@@ -352,7 +357,7 @@ int net_tcp_accept(uint16_t port, net_tcp_conn_t *conn,
     ac->seq = p->isn + 1;
     ac->ack = p->peer_seq;
     memcpy(ac->mac, p->peer_mac, 6);
-    if (p->rx_stage_len) {
+    if (ac->rx_buf && p->rx_stage_len) {
         uint32_t copy = p->rx_stage_len;
         if (copy > NET_TCP_RXBUF_SIZE) copy = NET_TCP_RXBUF_SIZE;
         memcpy(ac->rx_buf, p->rx_stage, copy);
