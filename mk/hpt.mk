@@ -23,11 +23,17 @@ hpt-check:
 		test -f "$(HPT_DIR)/app/include/hpt.h" || \
 		{ echo "HPT submodule is missing; run: git submodule update --init --recursive" >&2; exit 2; }
 
-$(HPT_HAX): hpt-check $(USER_LIBC_OBJS) | $(BUILD_DIR)
+$(HPT_HAX): hpt-check $(USER_LIBC_OBJS) $(SRC_DIR)/hpt_policy.c $(SRC_DIR)/hpt_policy.h $(HPT_DIR)/app/hpt_codec.c $(HPT_DIR)/app/hpt_codec.h $(HPT_DIR)/app/hpt_upstream.c $(HPT_DIR)/app/hpt_upstream.h | $(BUILD_DIR)
 	@mkdir -p $(@D)
-	$(CC) -c $(HAX_CFLAGS) -I$(HPT_DIR)/app $(HPT_DIR)/app/hpt.c \
+	$(CC) -c $(HAX_CFLAGS) -I$(SRC_DIR) -I$(HPT_DIR)/app $(HPT_DIR)/app/hpt.c \
 		-o $(BUILD_DIR)/app/hpt.o
-	$(LD) $(USER_LDFLAGS) $(USER_LIBC_OBJS) $(BUILD_DIR)/app/hpt.o -o $@
+	$(CC) -c $(HAX_CFLAGS) -I$(SRC_DIR) $(SRC_DIR)/hpt_policy.c \
+		-o $(BUILD_DIR)/app/hpt_policy.o
+	$(CC) -c $(HAX_CFLAGS) -I$(SRC_DIR) -I$(HPT_DIR)/app $(HPT_DIR)/app/hpt_codec.c \
+		-o $(BUILD_DIR)/app/hpt_codec.o
+	$(CC) -c $(HAX_CFLAGS) -I$(SRC_DIR) -I$(HPT_DIR)/app $(HPT_DIR)/app/hpt_upstream.c \
+		-o $(BUILD_DIR)/app/hpt_upstream.o
+	$(LD) $(USER_LDFLAGS) $(USER_LIBC_OBJS) $(BUILD_DIR)/app/hpt.o $(BUILD_DIR)/app/hpt_policy.o $(BUILD_DIR)/app/hpt_codec.o $(BUILD_DIR)/app/hpt_upstream.o -o $@
 	@echo "✓ hax app: $@ (HPT)"
 endif
 endif

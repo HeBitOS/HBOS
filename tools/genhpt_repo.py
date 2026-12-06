@@ -324,6 +324,80 @@ def build_libc6_package(out_dir: Path) -> str:
     )
 
 
+def build_gpu_module_package(out_dir: Path, pkg_name: str, payload_stem: str,
+                             mod_stem: str, desc: str) -> str | None:
+    """将 Linux GPU 适配驱动 (.so + .hko) 打包为 HPT HPK2 软件包。"""
+    import io
+    import json
+    import tarfile
+
+    repo_root = Path(__file__).resolve().parent.parent
+    mod_dir = repo_root / "build" / "modules"
+    so_path = mod_dir / f"{mod_stem}.so"
+    hko_path = mod_dir / f"{mod_stem}.hko"
+    if not so_path.is_file():
+        return None
+
+    entries = [
+        ("lib", "dir", 0o755, b""),
+        ("lib/modules", "dir", 0o755, b""),
+        (f"lib/modules/{mod_stem}.so", "file", 0o755, so_path.read_bytes()),
+    ]
+    if hko_path.is_file():
+        entries.append((f"lib/modules/{mod_stem}.hko", "file", 0o644, hko_path.read_bytes()))
+
+    files_meta = []
+    installed = 0
+    for path, kind, mode, data in entries:
+        item = {"path": path, "type": kind, "mode": "%04o" % mode, "size": len(data)}
+        if kind == "file":
+            item["sha256"] = hashlib.sha256(data).hexdigest()
+            installed += len(data)
+        files_meta.append(item)
+
+    manifest = {
+        "schema": 2,
+        "format": 2,
+        "name": pkg_name,
+        "version": "6.12.0",
+        "architecture": NAME,
+        "install_prefix": f"/opt/{pkg_name}",
+        "installed_size": installed,
+        "description": desc,
+        "depends": [],
+        "files": files_meta,
+    }
+    manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:", format=tarfile.USTAR_FORMAT) as tf:
+        minfo = tarfile.TarInfo(name=".HPT/manifest.json")
+        minfo.type = tarfile.REGTYPE
+        minfo.mode = 0o644
+        minfo.size = len(manifest_bytes)
+        tf.addfile(minfo, io.BytesIO(manifest_bytes))
+        for path, kind, mode, data in entries:
+            info = tarfile.TarInfo(name=f"root/{path}")
+            info.mode = mode
+            if kind == "dir":
+                info.type = tarfile.DIRTYPE
+                tf.addfile(info)
+            else:
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+    raw_tar = tar_buf.getvalue()
+    payload = b"HPK2\x00\x00\x00\x00" + struct.pack("<Q", len(raw_tar)) + raw_tar
+    payload_name = f"{payload_stem}.hax"
+    (out_dir / payload_name).write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    return (
+        f"{pkg_name}|6.12.0|{NAME}|{len(payload)}|{digest}|"
+        f"{payload_name}||{desc}|lib||apps|System;\n"
+    )
+
+
 def include_debian_hpk2_packages(out_dir: Path) -> list[str]:
     import json
 
@@ -415,6 +489,13 @@ def main() -> int:
             )
 
     records.insert(0, build_multifile_test_package(out_dir))
+    for pkg, stem, mod, dsc in (
+        ("linux-gpu-drm", "gpudrm", "linux_gpu_drm", "Linux DRM/VirGL 3D GPU 适配驱动 (.so/.hko)"),
+        ("linux-gpu-virtio", "gpuvirt", "linux_gpu_virtio", "Linux VirtIO-GPU KMS 驱动模块 (.so/.hko)"),
+    ):
+        grec = build_gpu_module_package(out_dir, pkg, stem, mod, dsc)
+        if grec:
+            records.insert(0, grec)
     for rec in reversed(include_debian_hpk2_packages(out_dir)):
         records.insert(0, rec)
     records.insert(0, build_libc6_package(out_dir))
