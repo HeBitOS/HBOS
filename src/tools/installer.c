@@ -12,6 +12,37 @@
 
 extern int get_key(void);
 
+/* ── 给 /dev/hbos-install-req 的窄接口 ────────────────────────────
+ *
+ * GUI 脚本通过设备写一行命令，内核用 cmd_execute() 执行它（见
+ * src/tools/install_req.c）。但"执行了"不等于"装成功了"：参数非法、
+ * 没检测到磁盘、格式化失败都会让 cmd_hbos_install 提前 return。
+ * 所以这里维护一份**真实结果**，供设备侧回报给 GUI：
+ *
+ *   0  = inst_execute 成功返回（磁盘真的写完了）
+ *  -1  = inst_execute 返回失败（有错误信息）
+ *  -2  = 压根没走到 inst_execute（用法错误 / 无可写磁盘 / 非 --auto 路径）
+ *
+ * 为什么必须区分 -2 与 -1：如果把"没执行"也报成 done，GUI 就会显示
+ * "安装完成"，而磁盘上什么都没有 —— 那正是这次要消灭的假实现。 */
+static volatile int g_last_result = -2;
+static void (*g_progress_sink)(int pct, const char *msg);
+
+/* 定义在本文件后面（TUI 进度打印）；--auto 路径复用它，见 auto_progress_cb。 */
+static void tui_progress_cb(int pct, const char *msg, void *ud);
+
+int tool_installer_last_result(void) { return g_last_result; }
+
+void tool_installer_set_progress_sink(void (*sink)(int pct, const char *msg)) {
+    g_progress_sink = sink;
+}
+
+/** --auto 路径的进度回调：控制台照旧打印，同时转发给设备侧（若有）。 */
+static void auto_progress_cb(int pct, const char *msg, void *ud) {
+    tui_progress_cb(pct, msg, ud);
+    if (g_progress_sink) g_progress_sink(pct, msg);
+}
+
 static int tui_read_key(void) {
     int c = get_key();
     if (c == 0x1B) {
@@ -248,6 +279,9 @@ static void run_tui_installer(void) {
 }
 
 static void cmd_hbos_install(int argc, char **argv) {
+    /* 默认"没执行安装"：只有真正调用 inst_execute 的分支才会改写它。
+     * 设备侧（/dev/hbos-install-req）靠它区分"装完了"和"只是命令跑完了"。 */
+    g_last_result = -2;
     int auto_mode = 0;
     const char *fs_kind = "ext4";
     const char *scheme_s = "gpt";
@@ -333,10 +367,13 @@ static void cmd_hbos_install(int argc, char **argv) {
     inst_plan_rebuild_auto(&plan);
 
     char err[96]; err[0] = '\0';
-    if (inst_execute(&plan, tui_progress_cb, NULL, err, sizeof(err)) < 0) {
+    if (inst_execute(&plan, auto_progress_cb, NULL, err, sizeof(err)) < 0) {
+        g_last_result = -1;
         console_puts("\x1b[31m[INSTALL] 失败: ");
         console_puts(err[0] ? err : "未知错误");
         console_puts("\x1b[0m\n");
+    } else {
+        g_last_result = 0;
     }
 }
 

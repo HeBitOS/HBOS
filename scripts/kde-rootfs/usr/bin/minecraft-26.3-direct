@@ -4,6 +4,11 @@ export PATH="/usr/lib/jvm/java-25-openjdk/bin:$PATH"
 export LD_LIBRARY_PATH="/opt/minecraft/8888/.minecraft/versions/Fabulously Optimized/natives-linux-x86_64:/usr/lib/x86_64-linux-gnu:/usr/lib/jvm/java-25-openjdk/lib:/usr/lib/jvm/java-25-openjdk/lib/server:${LD_LIBRARY_PATH:-}"
 export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
 export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland}
+# Mesa EGL 默认路径 eglGetDisplay(EGL_DEFAULT_DISPLAY) 在没有 X11 DISPLAY 的
+# 纯 Wayland 会话里会选中 DRI2/X11 平台并失败（err=0x3001 EGL_NOT_INITIALIZED，
+# 日志为 "egl: failed to create dri2 screen"）。实测同一环境下显式指定
+# EGL_PLATFORM=wayland（或 gbm）都能 eglInitialize 成功。
+export EGL_PLATFORM=${EGL_PLATFORM:-wayland}
 unset MESA_SHADER_CACHE_DISABLE
 export MESA_SHADER_CACHE_DIR=/var/cache/hbos/mesa
 /usr/bin/mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || true

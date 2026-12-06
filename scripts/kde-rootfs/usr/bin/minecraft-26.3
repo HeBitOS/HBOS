@@ -4,9 +4,18 @@ export HMCL_JAVA_HOME=/usr/lib/jvm/java-25-openjdk
 export PATH="/usr/lib/jvm/java-25-openjdk/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/lib/jvm/java-25-openjdk/lib:/usr/lib/jvm/java-25-openjdk/lib/server:${LD_LIBRARY_PATH:-}"
 export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
-export DISPLAY=${DISPLAY:-:0}
-export GDK_BACKEND=x11
+# Xwayland 未启动时不能假装有 DISPLAY：Mesa EGL 会选中 X11/DRI2 平台而失败。
+# 与 kde_session.sh 保持一致，只有 X0 socket 真实存在才保留 DISPLAY。
+if [ -S /tmp/.X11-unix/X0 ]; then
+    export DISPLAY=${DISPLAY:-:0}
+    export GDK_BACKEND=${GDK_BACKEND:-x11}
+else
+    unset DISPLAY
+    export GDK_BACKEND=wayland
+fi
 export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland}
+# 显式指定 EGL 平台，避免默认路径误选 DRI2（详见 minecraft-26.3-direct 注释）
+export EGL_PLATFORM=${EGL_PLATFORM:-wayland}
 unset MESA_SHADER_CACHE_DISABLE
 export MESA_SHADER_CACHE_DIR=/var/cache/hbos/mesa
 /usr/bin/mkdir -p "$MESA_SHADER_CACHE_DIR" /var/cache/hbos 2>/dev/null || true

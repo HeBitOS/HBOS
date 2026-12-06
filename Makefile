@@ -274,6 +274,7 @@ C_SRCS = \
 	$(SRC_DIR)/installer_core.c \
 	$(SRC_DIR)/fs.c \
 	$(SRC_DIR)/vfs.c \
+	$(SRC_DIR)/boot_profile.c \
 	$(SRC_DIR)/ata.c \
 	$(SRC_DIR)/fb.c \
 	$(SRC_DIR)/flanterm.c \
@@ -327,6 +328,7 @@ C_SRCS = \
 	$(SRC_DIR)/tools/ata.c \
 	$(SRC_DIR)/tools/disk.c \
 	$(SRC_DIR)/tools/installer.c \
+	$(SRC_DIR)/tools/install_req.c \
 	$(SRC_DIR)/tools/net.c \
 	$(SRC_DIR)/tools/editor.c \
 	$(SRC_DIR)/tools/cc.c \
@@ -1069,6 +1071,15 @@ dirty-test: | $(BUILD_DIR)
 		$(SRC_GUI_DIR)/gui_dirty.c -o $(BUILD_DIR)/test_dirty
 	$(BUILD_DIR)/test_dirty
 
+# /etc/hbos-profile → 启动会话的降级矩阵。选择逻辑是纯函数，宿主直编即可
+# 穷举：kde/hive/gnome/nogui/未知/大小写/CRLF/no-GUI 构建/KDE 缺标记。
+# 为什么必须覆盖：这条链路最坏的失败形态是"静默当成别的桌面启动"，
+# 在 QEMU 里看起来一切正常，只有单测能把它钉死。
+boot-profile-test: | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -I$(SRC_DIR) tests/host/test_boot_profile.c \
+		-o $(BUILD_DIR)/test_boot_profile
+	$(BUILD_DIR)/test_boot_profile
+
 # 概览排布：高度降序 / 同高按 x / 等比缩放。
 ov-test: | $(BUILD_DIR)
 	$(CC) -O2 -Wall -Wextra -I$(SRC_DIR) tests/host/test_overview.c \
@@ -1274,7 +1285,7 @@ virtio-gpu-drm-test: | $(BUILD_DIR)
 	gcc -O2 -Wall -Wextra -Isrc tests/host/test_virtio_gpu_drm.c -o $(BUILD_DIR)/test_virtio_gpu_drm
 	./$(BUILD_DIR)/test_virtio_gpu_drm
 
-test: check-headers ui-test de-test crypto-test hbfs-batch-test browser-test hive-test inflate-bench partition-test hpt-policy-test utf8-test i18n-test exfat-test ext4-test sched-test fx-test wm-geo-test wl-test ov-test dirty-test hax-anim-test fd-accmode-test preempt-test ext2-write-test ext4-read-test ext4-rw-test xfs-test tmpfs-test hkernel-elf-test ext2-format-test hid-parser-test linux-input-test hpt-convert-test server-primitives-test hpt-upstream-test virtio-gpu-drm-test
+test: check-headers ui-test de-test crypto-test hbfs-batch-test browser-test hive-test inflate-bench partition-test hpt-policy-test utf8-test i18n-test exfat-test ext4-test sched-test fx-test wm-geo-test wl-test ov-test dirty-test boot-profile-test hax-anim-test fd-accmode-test preempt-test ext2-write-test ext4-read-test ext4-rw-test xfs-test tmpfs-test hkernel-elf-test ext2-format-test hid-parser-test linux-input-test hpt-convert-test server-primitives-test hpt-upstream-test virtio-gpu-drm-test
 	@echo "✓ 宿主机测试全部通过"
 
 # 真实鼠标移动：QEMU monitor 注入 mouse_move，验证 QEMU → PS/2 → 内核
@@ -1393,6 +1404,7 @@ KDE_IMG ?= $(BUILD_DIR)/hbos-kde-chromium.img
 # 镜像由 rootfs 树 + 打包脚本共同决定。
 KDE_IMG_DEPS := scripts/mk_kde_image.sh \
                 $(wildcard scripts/kde-rootfs/etc/hbos-autostart) \
+                $(wildcard scripts/kde-rootfs/etc/hbos-profile) \
                 $(wildcard scripts/kde-rootfs/usr/bin/*) \
                 scripts/kde-rootfs/etc/xdg/kwinrulesrc \
                 scripts/kde-rootfs/usr/share/plasma/look-and-feel/org.kde.breeze.desktop/contents/layouts/org.kde.plasma.desktop-layout.js \

@@ -12,6 +12,7 @@
 #include "../user/hax_app.h"
 #include "../vfs.h"
 #include "../fs.h"
+#include "../boot_profile.h"
 #include "../usb_hid.h"
 #include "shell.h"
 
@@ -1221,6 +1222,77 @@ void cmd_exit(int argc, char **argv) {
 // 这个偏好每次开机都会丢失，退化为"每次都问"，属于预期行为。
 #define STARTUP_PREF_FILE "/config/startup.cfg"
 
+/* ── 安装器写入的桌面会话偏好 ─────────────────────────────────────
+ *
+ * `/etc/hbos-profile` 是安装器（src/installer_core.c）写下的"用户想要哪个
+ * 桌面"。以前它是一份**死配置**：写了没人读，于是 kde/gnome 选项对启动行为
+ * 毫无影响。现在由 src/boot_profile.c 解析，选择逻辑与降级规则都在那边，
+ * 这里只负责"读文件 + 执行它给出的命令"。
+ *
+ * 读不到（live ISO 没有这个文件）时返回空串，解析结果就是 NONE —— 原有
+ * 的启动选择/记忆逻辑原样执行，live 介质行为一个字节都不变。 */
+static void boot_profile_load(char *buf, uint32_t cap) {
+    if (!buf || cap == 0) return;
+    buf[0] = '\0';
+    vfs_node_t *node = vfs_lookup("/etc/hbos-profile");
+    if (!node || node->type == VFS_NODE_DIR) return;
+    int n = vfs_read(node, 0, buf, cap - 1);
+    if (n <= 0) { buf[0] = '\0'; return; }
+    buf[n] = '\0';
+}
+
+/** 按 /etc/hbos-profile 启动对应会话。
+ *
+ * @return 1 = 已经决定了这次启动（KDE/HIVE 已启动，或用户明确要求留在
+ *         shell）；0 = profile 没给结论（文件不存在/取值未知），调用方继续
+ *         走原有的"启动选择 + 记忆"逻辑。
+ *
+ * KDE 分支保留原来 `hbos-kde-auto` 那条路径上的 't' 逃逸：开机时按 t 仍然
+ * 能掉进命令行，不至于因为 profile 写了 kde 就再也进不去 shell。 */
+static int boot_profile_apply(void) {
+    char raw[64];
+    boot_profile_env_t env;
+    boot_profile_plan_t plan;
+
+    boot_profile_load(raw, sizeof(raw));
+    env.gui_build = HBOS_ENABLE_GUI ? 1 : 0;
+    env.kde_available = (vfs_lookup("/etc/hbos-autostart") &&
+                         vfs_lookup("/etc/hbos-kde-auto")) ? 1 : 0;
+
+    if (boot_profile_resolve(raw, &env, &plan) < 0) return 0;
+    if (plan.session == BOOT_SESSION_NONE) {
+        /* 未知取值也给一句提示，但不改变原有启动选择。 */
+        if (plan.note[0]) {
+            console_puts(plan.note);
+            console_puts("\r\n");
+        }
+        return 0;
+    }
+
+    console_puts("[BOOT] profile=");
+    console_puts(plan.requested);
+    console_puts(" -> session=");
+    console_puts(boot_profile_session_name(plan.session));
+    if (plan.fallback) console_puts(" (fallback)");
+    console_puts("\r\n");
+    if (plan.note[0]) {
+        console_puts(plan.note);
+        console_puts("\r\n");
+    }
+
+    if (plan.session == BOOT_SESSION_KDE) {
+        int early_k = kb_poll_key();
+        if (early_k == 't' || early_k == 'T') {
+            console_puts("[BOOT] Shell requested ('t')\r\n");
+            return 1;
+        }
+    }
+
+    const char *cmd = boot_profile_session_command(plan.session);
+    if (cmd) cmd_execute(cmd);
+    return 1;
+}
+
 int shell_get_startup_pref(void) {
     file_t *f = fs_find_file(STARTUP_PREF_FILE);
     if (!f || f->size == 0) return 0;   /* 还没设置过（第一次启动） */
@@ -1281,7 +1353,7 @@ void shell_run(void) {
     if (vfs_lookup("/etc/hbos-tui-chat")) {
         console_puts("[BOOT] HBOS AI TUI Chat\r\n");
         cmd_execute("run /usr/bin/hbos-tui-chat");
-    } else {
+    } else if (!boot_profile_apply()) {
 #if HBOS_ENABLE_GUI
     if (vfs_lookup("/etc/hbos-autostart")) {
         int early_k = kb_poll_key();
