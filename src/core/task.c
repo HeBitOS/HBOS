@@ -664,29 +664,29 @@ static task_t *pick_from_cpu(int cpu, int stealing) {
          * rsp，栈立刻串线（实测就是这样炸的）。 */
         if (t == cpu_current[cpu]) continue;
         if (cpu_idle[cpu] && t == cpu_idle[cpu]) continue;
-        if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) continue;
-        /* 只在"那个核确实在线"时才排除它正在运行的任务。
-         * 启动早期离线核的 cpu_current[] 里还留着初始化阶段的指针，
-         * 无条件排除会把所有任务都跳过 —— 实测直接卡在开机阶段。 */
-        {
-            int busy_elsewhere = 0;
+        if (t->state != TASK_READY) continue;
+        int busy_elsewhere = __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) ? 1 : 0;
+        if (!busy_elsewhere) {
             for (int oc = 0; oc < MAX_CPUS; oc++) {
                 if (oc == cpu) continue;
                 if (!cpu_idle[oc]) continue;              /* 该核还没建 idle = 未启用 */
                 if (cpu_current[oc] == t) { busy_elsewhere = 1; break; }
             }
-            if (busy_elsewhere) continue;
+        }
+        if (busy_elsewhere) {
+            /* Keep transiently on_cpu tasks in the runqueue so stealing/picking
+             * never drops a READY task into an orphan wait until queue drain. */
+            (void)schedq_push(q, &t->snode, t->prio);
+            continue;
         }
         /* 偷取只对"允许铺开"的任务生效。钉在某个核上的任务（主任务/
          * shell/GUI、各核空闲任务）被别的核偷走会直接要命：实测把 main
          * 偷到 AP 上之后，BSP 这边的任务跑完就再也找不到可运行任务，
          * 直接报"All tasks terminated"。 */
         if (stealing && (t->no_steal || !t->affinity_any)) {
-            if (t->state == TASK_READY && t != cpu_current[cpu])
-                (void)schedq_push(q, &t->snode, t->prio);
+            (void)schedq_push(q, &t->snode, t->prio);
             continue;
         }
-        if (t->state != TASK_READY) continue;
         /* 依赖未完成：重新挂回队尾，等前置结束（每轮最多重挂一次，
          * 由 guard 上界保证不会死循环）。 */
         if (t->dep_id != 0) {
@@ -828,15 +828,21 @@ static void sched_rebalance(task_t *t) {
     if (!t || !cpu_ready_inited) return;
     uint8_t old_cpu = t->cpu < MAX_CPUS ? t->cpu : 0;
     uint64_t f = smp_sched_lock_cpu(old_cpu);
-    int was_queued = t->snode.queued;
-    if (was_queued) (void)schedq_remove(&cpu_ready[old_cpu], &t->snode);
+    if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) ||
+        t == cpu_current[old_cpu] || !t->snode.queued) {
+        smp_sched_unlock_cpu(old_cpu, f);
+        return;
+    }
+    (void)schedq_remove(&cpu_ready[old_cpu], &t->snode);
     smp_sched_unlock_cpu(old_cpu, f);
 
     uint8_t new_cpu = (uint8_t)pick_cpu_for(t);
     f = smp_sched_lock_cpu(new_cpu);
-    t->cpu = new_cpu;
-    t->last_cpu = new_cpu;
-    if (was_queued && t->state == TASK_READY) sched_mark_ready(t);
+    if (!__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
+        t->cpu = new_cpu;
+        t->last_cpu = new_cpu;
+    }
+    if (t->state == TASK_READY) sched_mark_ready(t);
     smp_sched_unlock_cpu(new_cpu, f);
 }
 
@@ -1661,10 +1667,14 @@ void task_yield(void) {
 
     if (prev->state == TASK_RUNNING)
         sched_mark_ready(prev);
-    if (prev != next && prev != cpu_idle[my_cpu()] &&
+    int me = my_cpu();
+    if (prev != next && prev != cpu_idle[me] &&
         prev->state != TASK_TERMINATED &&
-        prev->state != TASK_BLOCKED && !prev->snode.queued)
-        (void)schedq_push(&cpu_ready[prev->cpu], &prev->snode, prev->prio);
+        prev->state != TASK_BLOCKED && !prev->snode.queued) {
+        prev->cpu = (uint8_t)me;
+        prev->last_cpu = (uint8_t)me;
+        (void)schedq_push(&cpu_ready[me], &prev->snode, prev->prio);
+    }
     sched_mark_running(next);
     smp_trace_switch(__func__, next);
     current_task = next;
@@ -1695,10 +1705,14 @@ void task_yield_if_runnable(void) {
     }
     if (prev->state == TASK_RUNNING)
         sched_mark_ready(prev);
-    if (prev != next && prev != cpu_idle[my_cpu()] &&
+    int me = my_cpu();
+    if (prev != next && prev != cpu_idle[me] &&
         prev->state != TASK_TERMINATED &&
-        prev->state != TASK_BLOCKED && !prev->snode.queued)
-        (void)schedq_push(&cpu_ready[prev->cpu], &prev->snode, prev->prio);
+        prev->state != TASK_BLOCKED && !prev->snode.queued) {
+        prev->cpu = (uint8_t)me;
+        prev->last_cpu = (uint8_t)me;
+        (void)schedq_push(&cpu_ready[me], &prev->snode, prev->prio);
+    }
     sched_mark_running(next);
     smp_trace_switch(__func__, next);
     current_task = next;
@@ -1745,24 +1759,39 @@ static void task_wake_sleepers_local(int cpu) {
 
 void task_wake_by_id(uint32_t tid) {
     if (!tid || __atomic_load_n(&g_sleeping_count, __ATOMIC_RELAXED) == 0) return;
-    for (int i = 0; i < MAX_TASKS; i++) {
-        task_t *t = &task_pool[i];
-        if (t->id != tid) continue;
-        if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) return;
+    task_t *t = task_lookup(tid);
+    if (!t) return;
+    for (int tries = 0; tries < 4; tries++) {
+        int target_cpu = (int)(t->cpu < MAX_CPUS ? t->cpu : 0);
+        uint64_t sf = smp_sched_lock_cpu(target_cpu);
+        if (t->id != tid || t->state != TASK_BLOCKED) {
+            smp_sched_unlock_cpu(target_cpu, sf);
+            return;
+        }
+        int cur_cpu = (int)(t->cpu < MAX_CPUS ? t->cpu : 0);
+        if (cur_cpu != target_cpu) {
+            smp_sched_unlock_cpu(target_cpu, sf);
+            continue;
+        }
+        if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
+            smp_sched_unlock_cpu(target_cpu, sf);
+            return;
+        }
         uint64_t until = __atomic_load_n(&t->sleep_until_tick, __ATOMIC_ACQUIRE);
-        int target_cpu = (int)t->cpu;
-        if (target_cpu < 0 || target_cpu >= MAX_CPUS) target_cpu = 0;
-        if (t->state == TASK_BLOCKED) {
-            if (__atomic_compare_exchange_n(&t->sleep_until_tick, &until, 0,
-                                            0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                __atomic_fetch_sub(&g_sleeping_count, 1, __ATOMIC_RELAXED);
-                t->state = TASK_READY;
-                (void)schedq_push_ready(t);
-                if (target_cpu != my_cpu()) {
-                    extern void smp_send_reschedule(int cpu);
-                    smp_send_reschedule(target_cpu);
-                }
-            }
+        int woke = 0;
+        if (until != 0 &&
+            __atomic_compare_exchange_n(&t->sleep_until_tick, &until, 0,
+                                        0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_fetch_sub(&g_sleeping_count, 1, __ATOMIC_RELAXED);
+            t->state = TASK_READY;
+            if (!t->snode.queued && t != cpu_current[target_cpu])
+                (void)schedq_push(&cpu_ready[target_cpu], &t->snode, t->prio);
+            woke = 1;
+        }
+        smp_sched_unlock_cpu(target_cpu, sf);
+        if (woke && target_cpu != my_cpu()) {
+            extern void smp_send_reschedule(int cpu);
+            smp_send_reschedule(target_cpu);
         }
         return;
     }
@@ -2137,7 +2166,6 @@ void task_exit(void) {
         task_t *prev = current_task;
         current_task = next;
         task_switch_kernel_context(prev, next);
-        task_reap_address_spaces();
         tss_set_stack_cpu(my_cpu(), next->stack_base + next->stack_size);
         task_switch_tls(prev, next);
         task_switch(&prev->rsp, &next->rsp, prev->fpu_state, next->fpu_state, &prev->on_cpu);
@@ -3127,10 +3155,14 @@ void task_schedule(void) {
     /* 不变量：被换下去的任务必须躺在就绪队列里。schedq_pick 会把"本核
      * 正在跑的那个"从队头弹掉，如果这一轮恰好弹到它、又选了别的任务，
      * 它就会既不在队列里也不在跑——再也回不来。这里补一次入队。 */
-    if (cur != next && cur != cpu_idle[my_cpu()] &&
+    int me = my_cpu();
+    if (cur != next && cur != cpu_idle[me] &&
         cur->state != TASK_TERMINATED &&
-        cur->state != TASK_BLOCKED && !cur->snode.queued)
-        (void)schedq_push(&cpu_ready[cur->cpu], &cur->snode, cur->prio);
+        cur->state != TASK_BLOCKED && !cur->snode.queued) {
+        cur->cpu = (uint8_t)me;
+        cur->last_cpu = (uint8_t)me;
+        (void)schedq_push(&cpu_ready[me], &cur->snode, cur->prio);
+    }
     sched_mark_running(next);
     smp_trace_switch(__func__, next);
     task_t *prev = current_task;

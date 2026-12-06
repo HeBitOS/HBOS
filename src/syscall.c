@@ -6644,17 +6644,22 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                     console_puts(")\n");
                     return (uint64_t)(-ENODEV);
                 }
-                /* 空文件允许映射（off 必须为 0）；否则越界才算错。 */
-                if (mapping_file_size == 0) {
-                    if (off != 0) {
+                int is_drm_or_fb = mapping_entry->node &&
+                    (drm_card_is_card_node(mapping_entry->node) ||
+                     fbdev_is_node(mapping_entry->node));
+                /* 空文件允许映射（off 必须为 0）；设备节点（DRM/fbdev）的 off 编码句柄，由 VM_BACKING_DRM 校验。 */
+                if (!is_drm_or_fb) {
+                    if (mapping_file_size == 0) {
+                        if (off != 0) {
+                            mmap_log_failure(fd, len, prot, flags, (uint64_t)off,
+                                             0, -EINVAL);
+                            return (uint64_t)(-EINVAL);
+                        }
+                    } else if ((uint64_t)off >= mapping_file_size) {
                         mmap_log_failure(fd, len, prot, flags, (uint64_t)off,
-                                         0, -EINVAL);
+                                         mapping_file_size, -EINVAL);
                         return (uint64_t)(-EINVAL);
                     }
-                } else if ((uint64_t)off >= mapping_file_size) {
-                    mmap_log_failure(fd, len, prot, flags, (uint64_t)off,
-                                     mapping_file_size, -EINVAL);
-                    return (uint64_t)(-EINVAL);
                 }
                 /* 可写 MAP_SHARED 文件映射：以前直接 EOPNOTSUPP，结果
                  * Chromium 的 base::SharedMemory（/dev/shm 下的文件）建不
@@ -7973,52 +7978,54 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
         case HBOS_SYS_FUTEX: {
             int operation = (int)f->a1;
             const void *timeout = (const void *)f->a3;
-            linux_x86_timespec_t monotonic_deadline;
-            /* WAIT_BITSET uses an absolute deadline; translate realtime with
-             * the same clock source as clock_gettime, rather than comparing
-             * an epoch timestamp against PIT uptime. */
-            if ((operation & 127) == 9 && (operation & 256) && timeout) {
+            linux_x86_timespec_t pit_deadline;
+            /* WAIT_BITSET uses an absolute deadline (CLOCK_REALTIME if bit 8
+             * is set, else CLOCK_MONOTONIC). Convert to PIT-based deadline so
+             * linux_compat_futex6 never mixes TSC clock_gettime with PIT ticks. */
+            if ((operation & 127) == 9 && timeout) {
                 const linux_x86_timespec_t *requested = timeout;
                 if (requested->seconds < 0 || requested->nanoseconds < 0 ||
                     requested->nanoseconds >= 1000000000LL) {
-                    static int futex_ts_logs;
-                    if (futex_ts_logs < 16) {
-                        futex_ts_logs++;
-                        console_puts("[FUTEX-TS-EINVAL] pid=");
-                        trace_put_udec(task_get_id());
-                        console_puts(" sec=0x");
-                        trace_put_hex((uint64_t)requested->seconds);
-                        console_puts(" nsec=0x");
-                        trace_put_hex((uint64_t)requested->nanoseconds);
-                        console_putchar('\n');
-                    }
                     return (uint64_t)(int64_t)-EINVAL;
                 }
-                linux_x86_timespec_t realtime, monotonic;
-                linux_clock_now(0, &realtime);
-                linux_clock_now(1, &monotonic);
-                monotonic_deadline.seconds = requested->seconds -
-                    realtime.seconds + monotonic.seconds;
-                monotonic_deadline.nanoseconds = requested->nanoseconds -
-                    realtime.nanoseconds + monotonic.nanoseconds;
-                if (monotonic_deadline.nanoseconds < 0) {
-                    monotonic_deadline.nanoseconds += 1000000000LL;
-                    monotonic_deadline.seconds--;
-                } else if (monotonic_deadline.nanoseconds >= 1000000000LL) {
-                    monotonic_deadline.nanoseconds -= 1000000000LL;
-                    monotonic_deadline.seconds++;
+                linux_x86_timespec_t now;
+                linux_clock_now((operation & 256) ? 0 : 1, &now);
+                int64_t dsec = requested->seconds - now.seconds;
+                int64_t dnsec = requested->nanoseconds - now.nanoseconds;
+                if (dnsec < 0) {
+                    dnsec += 1000000000LL;
+                    dsec--;
                 }
-                if (monotonic_deadline.seconds < 0)
-                    monotonic_deadline.seconds = monotonic_deadline.nanoseconds = 0;
-                timeout = &monotonic_deadline;
+                if (dsec < 0 || (dsec == 0 && dnsec <= 0)) {
+                    uint32_t *uaddr = (uint32_t *)f->a0;
+                    if (!uaddr || ((uintptr_t)uaddr & 3U))
+                        return (uint64_t)(int64_t)-EINVAL;
+                    if (__atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != (uint32_t)f->a2)
+                        return (uint64_t)(int64_t)-EAGAIN;
+                    return (uint64_t)(int64_t)-ETIMEDOUT;
+                }
+                uint32_t hz = pit_get_frequency_hz();
+                if (!hz) hz = 100;
+                uint64_t ticks = pit_get_ticks();
+                int64_t pit_sec = (int64_t)(ticks / hz);
+                int64_t pit_nsec = (int64_t)(((ticks % hz) * 1000000000ULL) / hz);
+                pit_deadline.seconds = pit_sec + dsec;
+                pit_deadline.nanoseconds = pit_nsec + dnsec;
+                if (pit_deadline.nanoseconds >= 1000000000LL) {
+                    pit_deadline.nanoseconds -= 1000000000LL;
+                    pit_deadline.seconds++;
+                }
+                timeout = &pit_deadline;
                 operation &= ~256;
             }
+            errno = 0;
             int ret = linux_compat_futex6((uint32_t *)f->a0, operation,
                                           (uint32_t)f->a2, timeout,
                                           (uint32_t *)f->a4,
                                           (uint32_t)f->a5);
-            if (ret < 0 && errno != EAGAIN &&
-                errno != ETIMEDOUT && errno != EINTR) {
+            int futex_err = errno;
+            if (ret < 0 && futex_err != EAGAIN &&
+                futex_err != ETIMEDOUT && futex_err != EINTR) {
                 static int futex_err_logs;
                 if (futex_err_logs < 32) {
                     futex_err_logs++;
@@ -8033,11 +8040,15 @@ uint64_t syscall_dispatch_frame(hbos_syscall_frame_t *f) {
                     console_puts(" addr=0x");
                     trace_put_hex(f->a0);
                     console_puts(" errno=");
-                    trace_put_udec((uint64_t)errno);
+                    trace_put_udec((uint64_t)futex_err);
                     console_putchar('\n');
                 }
             }
-            return finish_syscall(ret);
+            if (ret < 0 && futex_err == 0)
+                return (uint64_t)(int64_t)-EAGAIN;
+            if (ret < 0)
+                return (uint64_t)(int64_t)-futex_err;
+            return (uint64_t)(int64_t)ret;
         }
 
         case HBOS_SYS_ARCH_PRCTL: {

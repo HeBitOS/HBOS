@@ -393,8 +393,8 @@ static int drm_dumb_create(const drm_mode_create_dumb_t *req,
     uint64_t pitch = ((uint64_t)req->width * req->bpp + 7U) / 8U;
     pitch = (pitch + 63U) & ~63ULL;
     uint64_t size = pitch * req->height;
-    /* 上限 64 MiB：再大就不是 dumb buffer 的用途了，也容易把 PMM 打穿。 */
-    if (size == 0 || size > 64ULL * 1024 * 1024) return -EINVAL;
+    /* 上限 256 MiB：VirGL 大纹理/暂存 VBO（如 MC 26.3 staging buffer）可超过 64 MiB。 */
+    if (size == 0 || size > 256ULL * 1024 * 1024) return -EINVAL;
     uint32_t pages = (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
 
     uint32_t slot = DRM_CARD_MAX_DUMB;
@@ -477,7 +477,7 @@ static int drm_ioctl_version(drm_version_t *v) {
         v->desc[n] = '\0';
     }
     v->version_major = virtio_gpu_is_ready() ? 0 : 1;
-    v->version_minor = virtio_gpu_is_ready() ? 1 : 0;
+    v->version_minor = 0;
     v->version_patchlevel = 0;
     v->name_len = name_len;
     v->date_len = date_len;
@@ -860,13 +860,14 @@ static int drm_ioctl_virtgpu_dispatch(uint32_t nr, void *arg) {
         }
         case 0x44: { /* VIRTGPU_RESOURCE_CREATE */
             drm_virtgpu_resource_create_t *rc = (drm_virtgpu_resource_create_t *)arg;
-            /* 支持 VirGL 1D buffer (height<=1 & large width) 与 2D/3D 纹理 */
+            /* 支持 VirGL 1D buffer (PIPE_BUFFER: target==0 时 width 是字节数而非 4B 像素) 与 2D/3D 纹理 */
             uint32_t eff_w = rc->width ? rc->width : 1U;
             uint32_t eff_h = rc->height ? rc->height : 1U;
             uint32_t eff_bpp = 32U;
-            uint64_t min_bytes = (uint64_t)eff_w * (uint64_t)eff_h * 4ULL;
-            if ((rc->target == 0 && eff_h == 1U && rc->size > 0) ||
-                ((uint64_t)rc->size > min_bytes)) {
+            uint64_t min_bytes = (rc->target == 0)
+                ? (uint64_t)eff_w * (uint64_t)eff_h
+                : (uint64_t)eff_w * (uint64_t)eff_h * 4ULL;
+            if (rc->target == 0 || (uint64_t)rc->size > min_bytes) {
                 uint64_t want = (uint64_t)rc->size > min_bytes ? (uint64_t)rc->size : min_bytes;
                 eff_w = 1024U;
                 eff_h = (uint32_t)((want + 4095ULL) / 4096ULL);

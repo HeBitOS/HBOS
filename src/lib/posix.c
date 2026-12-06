@@ -502,10 +502,21 @@ int open(const char *path, int flags, ...) {
         if (entry && entry->type == VFS_NODE_SYMLINK)
             return set_errno(ENOENT);
         if (!(flags & O_CREAT)) return set_errno(ENOENT);
+        {
+            const char *slash = strrchr(full, '/');
+            if (slash && slash > full) {
+                char parent[256];
+                size_t plen = (size_t)(slash - full);
+                if (plen >= sizeof(parent)) return set_errno(EINVAL);
+                memcpy(parent, full, plen);
+                parent[plen] = '\0';
+                vfs_node_t *pnode = vfs_lookup(parent);
+                if (!pnode) return set_errno(ENOENT);
+                if (pnode->type != VFS_NODE_DIR) return set_errno(ENOTDIR);
+            }
+        }
         node = vfs_create(full);
-        /* vfs_create 现在按 -errno 返回失败原因（EROFS/ENOSPC/EEXIST…），
-         * 原来一律折成 ENOSPC，会让用户态把"只读"误判成"磁盘满"。 */
-        if (!node) return set_errno(ENOSPC);   /* vfs_create 尚不返回 -errno，保持原语义 */
+        if (!node) return set_errno(ENOSPC);
         created = 1;
     }
     if ((flags & O_DIRECTORY) && node->type != VFS_NODE_DIR) return set_errno(ENOTDIR);

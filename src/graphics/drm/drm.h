@@ -40,7 +40,7 @@
 #define DRM_CARD_ENCODER_ID    3U
 #define DRM_CARD_PLANE_ID      4U
 
-#define DRM_CARD_MAX_DUMB      2048U /**< 同时存在的 dumb buffer / VirGL 资源上限 */
+#define DRM_CARD_MAX_DUMB      16384U /**< 同时存在的 dumb buffer / VirGL 资源上限 */
 #define DRM_CARD_MAX_FB        32U  /**< 同时存在的 framebuffer 上限 */
 #define DRM_CARD_MAX_EVENTS    8U   /**< 未读 DRM 事件上限 */
 #define DRM_CARD_MAX_MODES     4U   /**< connector 暴露的模式数上限 */

@@ -907,6 +907,14 @@ void isr_handler(isr_regs_t *regs) {
     if (vec == EXC_PF && !(regs->err_code & PF_P) &&
         cr2_val >= PAGE_SIZE && cr2_val < 0x0000800000000000ULL) {
         int df_ret = task_handle_demand_fault(cr2_val, regs->err_code);
+        if ((regs->cs & 3) == 3) {
+            extern int vfs_fs_held_by_current(uintptr_t *caller_out);
+            extern void vfs_fs_release_owner(void *task_ptr);
+            uintptr_t pf_lc = 0;
+            if (vfs_fs_held_by_current(&pf_lc)) {
+                vfs_fs_release_owner(task_current());
+            }
+        }
         if (df_ret > 0)
             return;
         if (df_ret < 0) {

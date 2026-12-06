@@ -376,6 +376,7 @@ static file_t *fs_claim_slot(uint32_t limit) {
         }
 #endif
         if (i >= fs_high_water) fs_high_water = i + 1;
+        fs_name_index_valid = 0;
         return f;
     }
     return NULL;
@@ -603,7 +604,7 @@ static int ext2_scan_cb(void *ctx, const char *name, uint32_t ftype, uint32_t in
     memcpy(f->node.name, f->name, pos + 1);
     fs.file_count++;
 
-    if (is_dir && !skip_subtree && (!w || w->depth < 12)) {
+    if (is_dir && !skip_subtree && (!w || w->depth < 24)) {
         ext2_walk_t child = { nm, w ? w->depth + 1 : 1 };
         (void)ext2_iter_dir(&ext2_fs, &inode, ext2_scan_cb, &child);
     }
@@ -690,6 +691,7 @@ static int ext2_vfs_unlink(vfs_node_t *node) {
         f->name[0] = '\0';
         f->node.name[0] = '\0';
         f->node.size = 0;
+        fs_name_index_valid = 0;
         if (fs.file_count > 0) fs.file_count--;
     }
     return ret;
@@ -762,7 +764,7 @@ static int xfs_scan_cb(void *ctx, const char *name, uint8_t ftype, uint64_t ino)
     memcpy(f->node.name, f->name, pos + 1);
     fs.file_count++;
 
-    if (is_dir && !skip_subtree && (!w || w->depth < 12)) {
+    if (is_dir && !skip_subtree && (!w || w->depth < 24)) {
         xfs_walk_t child = { nm, w ? w->depth + 1 : 1 };
         (void)xfs_iter_dir(&xfs_fs, &inode, xfs_scan_cb, &child);
     }
@@ -907,6 +909,7 @@ static int fat32_vfs_unlink(vfs_node_t *node) {
         f->name[0] = '\0';
         f->node.name[0] = '\0';
         f->node.size = 0;
+        fs_name_index_valid = 0;
         if (fs.file_count > 0) fs.file_count--;
     }
     return ret;
@@ -2515,6 +2518,48 @@ file_t *fs_find_file(const char *name) {
         }
         bucket = (bucket + 1) & (FS_NAME_BUCKETS - 1);
     }
+    if (fs_backend == FS_BACKEND_EXT2) {
+        char basename[MAX_FILENAME];
+        uint32_t parent = ext2_resolve_parent(norm, basename);
+        if (parent) {
+            ext2_inode_t dir_inode;
+            uint32_t ino = 0;
+            if (ext2_read_inode(&ext2_fs, parent, &dir_inode) == 0 &&
+                ext2_lookup(&ext2_fs, &dir_inode, basename, &ino) == 0 && ino) {
+                ext2_inode_t inode;
+                if (ext2_read_inode(&ext2_fs, ino, &inode) == 0) {
+                    uint32_t kind = inode.i_mode & EXT2_S_IFMT;
+                    if (kind == EXT2_S_IFREG || kind == EXT2_S_IFDIR || kind == EXT2_S_IFLNK) {
+                        file_t *f = fs_claim_slot(0);
+                        if (f) {
+                            int is_dir = (kind == EXT2_S_IFDIR);
+                            int is_link = (kind == EXT2_S_IFLNK);
+                            strcpy(f->name, norm);
+                            f->size = inode.i_size;
+                            f->capacity = inode.i_size > RAMFS_MAX_FILE_SIZE ? inode.i_size : RAMFS_MAX_FILE_SIZE;
+                            f->data = NULL;
+                            f->disk_slot = ino;
+                            f->used = 1;
+                            f->type = is_dir ? 1 : (is_link ? 2 : 0);
+                            f->node.type = is_dir ? VFS_NODE_DIR :
+                                           (is_link ? VFS_NODE_SYMLINK : VFS_NODE_FILE);
+                            f->node.size = f->size;
+                            f->node.capacity = f->capacity;
+                            f->node.private_data = f;
+                            f->node.ops = &ext2_ops;
+                            f->node.uid = inode.i_uid;
+                            f->node.gid = inode.i_gid;
+                            f->node.mode = inode.i_mode;
+                            strcpy(f->node.name, norm);
+                            fs.file_count++;
+                            vfs_fs_unlock();
+                            return f;
+                        }
+                    }
+                }
+            }
+        }
+    }
     vfs_fs_unlock();
     return NULL;
 }
@@ -3449,6 +3494,7 @@ static int fs_rmdir_nolock(const char *name) {
         f->name[0] = '\0';
         f->node.name[0] = '\0';
         f->node.size = 0;
+        fs_name_index_valid = 0;
         if (fs.file_count > 0) fs.file_count--;
         return 0;
     }
@@ -3461,6 +3507,7 @@ static int fs_rmdir_nolock(const char *name) {
         f->name[0] = '\0';
         f->node.name[0] = '\0';
         f->node.size = 0;
+        fs_name_index_valid = 0;
         if (fs.file_count > 0) fs.file_count--;
         return 0;
     }

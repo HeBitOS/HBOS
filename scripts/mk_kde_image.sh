@@ -213,6 +213,14 @@ if [ -f build/tmp/xdg-shell-server-protocol.c ] && [ -f build/tmp/xdg-shell-serv
         -Wl,-rpath-link,"$ROOTFS/usr/lib/x86_64-linux-gnu" \
         -l:libwayland-server.so.0 -o "$ROOTFS/usr/bin/hbos_wl_fb"
 fi
+if [ -f tools/libhbos_wl_virgl.c ]; then
+    ${CC:-cc} -shared -fPIC -O2 -Wall -Wextra -I/usr/include/libdrm \
+        tools/libhbos_wl_virgl.c \
+        -L"$ROOTFS/usr/lib/x86_64-linux-gnu" \
+        -Wl,-rpath-link,"$ROOTFS/usr/lib/x86_64-linux-gnu" \
+        -ldl -l:libwayland-client.so.0 \
+        -o "$ROOTFS/usr/lib/libhbos_wl_virgl.so"
+fi
 ROOTFS_ABS=$(readlink -f "$ROOTFS")
 OUT_ABS=$(readlink -f "$(dirname "$OUT")")/$(basename "$OUT")
 case "$OUT_ABS/" in
@@ -273,7 +281,9 @@ START=$SECONDS
 # ---- 4. standalone ext2 partition -----------------------------------------
 PART="$WORK/part.img"
 FS_BLOCKS=$((PART_BYTES / FS_BLOCK_SIZE))
-truncate -s "$PART_BYTES" "$PART"
+if ! truncate -s "$PART_BYTES" "$PART" 2>/dev/null; then
+    dd if=/dev/zero of="$PART" bs=1M count=$((PART_BYTES / 1048576)) status=none
+fi
 
 MKE2FS_ARGS=(-t ext2 -q -b "$FS_BLOCK_SIZE" -I "$FS_INODE_SIZE" -N "$FS_INODES")
 if [ "$REPRODUCIBLE" -eq 1 ]; then

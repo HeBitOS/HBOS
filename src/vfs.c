@@ -3,6 +3,7 @@
  * @brief 虚拟文件系统（VFS）实现，提供统一的文件操作接口
  */
 #include "vfs.h"
+#include "core/heap.h"
 #include "core/pmm.h"
 #include "devfs.h"
 #include "errno.h"
@@ -61,6 +62,21 @@ static volatile int vfs_fs_busy;
 static task_t *vfs_fs_owner;   /* 只由持有者读写（持锁期间禁止本核抢占） */
 static int vfs_fs_depth;
 static uintptr_t vfs_fs_caller;
+static volatile int vfs_fs_meta_lock;
+
+static inline uint64_t vfs_meta_lock_irqsave(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    while (__sync_lock_test_and_set(&vfs_fs_meta_lock, 1))
+        __asm__ volatile("pause" ::: "memory");
+    return flags;
+}
+
+static inline void vfs_meta_unlock_irqrestore(uint64_t flags) {
+    __sync_lock_release(&vfs_fs_meta_lock);
+    if (flags & 0x200ULL)
+        __asm__ volatile("sti" ::: "memory");
+}
 
 int vfs_fs_held_by_current(uintptr_t *caller_out) {
     task_t *self = task_current();
@@ -71,94 +87,123 @@ int vfs_fs_held_by_current(uintptr_t *caller_out) {
 
 void vfs_fs_release_owner(void *task_ptr) {
     task_t *task = (task_t *)task_ptr;
-    if (!task || vfs_fs_owner != task) return;
+    if (!task) return;
+    uint64_t f = vfs_meta_lock_irqsave();
+    if (vfs_fs_owner != task) {
+        vfs_meta_unlock_irqrestore(f);
+        return;
+    }
     int d = vfs_fs_depth;
     vfs_fs_depth = 0;
     vfs_fs_owner = 0;
-    __sync_lock_release(&vfs_fs_busy);
-    while (d-- > 0) task_preempt_enable();
+    vfs_fs_busy = 0;
+    vfs_meta_unlock_irqrestore(f);
+    if (task == task_current()) {
+        while (d-- > 0) task_preempt_enable();
+    }
 }
 
 void vfs_fs_lock(void) {
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     task_t *self = task_current();
     if (!self) return;                 /* 调度器起来之前的单线程初始化 */
     task_preempt_disable();
-    if (vfs_fs_owner == self) {        /* 可重入 */
-        vfs_fs_depth++;
-        return;
-    }
     uint32_t wait_rounds = 0;
-    while (__sync_lock_test_and_set(&vfs_fs_busy, 1)) {
+    for (;;) {
+        uint64_t f = vfs_meta_lock_irqsave();
+        if (vfs_fs_owner == self) {    /* 可重入 */
+            vfs_fs_busy = 1;
+            vfs_fs_depth++;
+            vfs_meta_unlock_irqrestore(f);
+            return;
+        }
         task_t *owner = vfs_fs_owner;
-        if (owner && owner->state == TASK_TERMINATED) {
-            vfs_fs_depth = 0;
-            vfs_fs_owner = 0;
-            __sync_lock_release(&vfs_fs_busy);
-            continue;
+        if (!vfs_fs_busy || (owner && owner->state == TASK_TERMINATED)) {
+            vfs_fs_busy = 1;
+            vfs_fs_owner = self;
+            vfs_fs_depth = 1;
+            vfs_fs_caller = caller;
+            vfs_meta_unlock_irqrestore(f);
+            return;
         }
         wait_rounds++;
-        if (wait_rounds == 200000u) {
+        int should_log = (wait_rounds == 200000u);
+        char owner_name[sizeof(self->name)];
+        uint32_t oid = 0;
+        int ost = 0, ocpu = 0;
+        uint64_t onr = 0, oa0 = 0;
+        uintptr_t snap_caller = vfs_fs_caller;
+        int has_owner = (owner != 0);
+        if (should_log && owner) {
+            for (size_t k = 0; k < sizeof(owner_name) - 1 && owner->name[k]; k++) {
+                owner_name[k] = owner->name[k];
+                owner_name[k + 1] = 0;
+            }
+            if (!owner->name[0]) owner_name[0] = 0;
+            oid = owner->id;
+            ost = (int)owner->state;
+            ocpu = (int)owner->cpu;
+            onr = owner->last_syscall_nr;
+            oa0 = owner->last_syscall_a0;
+        }
+        vfs_meta_unlock_irqrestore(f);
+        if (should_log) {
             extern void console_puts(const char *s);
             extern void console_putchar(char c);
             console_puts("[VFS-STUCK] waiter=");
             console_puts(self->name);
             console_puts(" owner=");
-            console_puts(owner ? owner->name : "(null)");
-            if (owner) {
+            console_puts(has_owner ? owner_name : "(null)");
+            if (has_owner) {
                 console_puts(" oid=");
-                char b[16]; int i = 0; uint32_t v = owner->id; char t[16]; int j = 0;
+                char b[16]; int i = 0; uint32_t v = oid; char t[16]; int j = 0;
                 if (!v) b[i++] = '0';
                 else { while (v) { t[j++] = (char)('0' + v % 10); v /= 10; } while (j) b[i++] = t[--j]; }
                 b[i] = 0; console_puts(b);
-                console_puts(" st="); console_putchar((char)('0' + (int)owner->state));
-                console_puts(" cpu="); console_putchar((char)('0' + (int)owner->cpu));
+                console_puts(" st="); console_putchar((char)('0' + ost));
+                console_puts(" cpu="); console_putchar((char)('0' + ocpu));
                 console_puts(" onr=0x");
                 for (int sh = 28; sh >= 0; sh -= 4) {
-                    unsigned d = (unsigned)((owner->last_syscall_nr >> sh) & 0xf);
+                    unsigned d = (unsigned)((onr >> sh) & 0xf);
                     console_putchar((char)(d < 10 ? '0' + d : 'a' + d - 10));
                 }
                 console_puts(" oa0=0x");
                 for (int sh = 28; sh >= 0; sh -= 4) {
-                    unsigned d = (unsigned)((owner->last_syscall_a0 >> sh) & 0xf);
+                    unsigned d = (unsigned)((oa0 >> sh) & 0xf);
                     console_putchar((char)(d < 10 ? '0' + d : 'a' + d - 10));
                 }
             }
             console_puts(" caller=0x");
-            uintptr_t c = vfs_fs_caller;
             for (int sh = 60; sh >= 0; sh -= 4) {
-                unsigned d = (unsigned)((c >> sh) & 0xf);
+                unsigned d = (unsigned)((snap_caller >> sh) & 0xf);
                 console_putchar((char)(d < 10 ? '0' + d : 'a' + d - 10));
             }
             console_putchar('\n');
         }
         task_preempt_enable();         /* 等待期间必须可被调度，否则死等 */
-        for (int spin = 0; spin < 64 && vfs_fs_busy; spin++)
+        for (int spin = 0; spin < 64 && __atomic_load_n(&vfs_fs_busy, __ATOMIC_RELAXED); spin++)
             __asm__ volatile("pause");
-        if (vfs_fs_busy) {
+        if (__atomic_load_n(&vfs_fs_busy, __ATOMIC_RELAXED)) {
             extern void task_yield_if_runnable(void);
             task_yield_if_runnable();
-            if (vfs_fs_busy) task_yield();
+            if (__atomic_load_n(&vfs_fs_busy, __ATOMIC_RELAXED)) task_yield();
         }
         task_preempt_disable();
     }
-    vfs_fs_owner = self;
-    vfs_fs_depth = 1;
-    vfs_fs_caller = (uintptr_t)__builtin_return_address(0);
 }
 
 void vfs_fs_unlock(void) {
     task_t *self = task_current();
     if (!self) return;
-    if (vfs_fs_owner != self) {        /* 防御：未持锁的 unlock 不破坏计数 */
-        task_preempt_enable();
-        return;
+    uint64_t f = vfs_meta_lock_irqsave();
+    if (vfs_fs_owner == self) {        /* 防御：未持锁的 unlock 不破坏计数 */
+        if (--vfs_fs_depth <= 0) {
+            vfs_fs_depth = 0;
+            vfs_fs_owner = 0;
+            vfs_fs_busy = 0;
+        }
     }
-    if (--vfs_fs_depth > 0) {
-        task_preempt_enable();
-        return;
-    }
-    vfs_fs_owner = 0;
-    __sync_lock_release(&vfs_fs_busy);
+    vfs_meta_unlock_irqrestore(f);
     task_preempt_enable();
 }
 
@@ -728,17 +773,32 @@ int vfs_read(vfs_node_t *node, uint32_t offset, void *buf, uint32_t count) {
     if (node->type == VFS_NODE_CHARDEV)
         return node->ops->read(node, offset, buf, count);
     uint8_t *out = (uint8_t *)buf;
+    int is_user = ((uintptr_t)buf < 0x0000800000000000ULL);
+    uint32_t kcap = count < VFS_FS_LOCK_CHUNK ? count : VFS_FS_LOCK_CHUNK;
+    uint8_t *kbuf = (is_user && kcap) ? (uint8_t *)kmalloc(kcap) : NULL;
     uint32_t done = 0;
+    int had_lock = vfs_fs_held_by_current(NULL);
     while (done < count) {
         uint32_t chunk = count - done;
         if (chunk > VFS_FS_LOCK_CHUNK) chunk = VFS_FS_LOCK_CHUNK;
+        void *dst = kbuf ? kbuf : (out + done);
         vfs_fs_lock();
-        int r = node->ops->read(node, offset + done, out + done, chunk);
+        int r = node->ops->read(node, offset + done, dst, chunk);
         vfs_fs_unlock();
-        if (r < 0) return done ? (int)done : r;
+        if (!had_lock && vfs_fs_held_by_current(NULL)) {
+            vfs_fs_release_owner(task_current());
+        }
+        if (r < 0) {
+            if (kbuf) kfree(kbuf);
+            return done ? (int)done : r;
+        }
+        /* Copy to user buffer outside vfs_fs_lock so demand #PF (mm lock)
+         * never inversions with mmap holding mm lock -> vfs_fs_lock. */
+        if (kbuf && r > 0) memcpy(out + done, kbuf, (size_t)r);
         done += (uint32_t)r;
         if ((uint32_t)r < chunk) break;   /* 短读（EOF/后端上限） */
     }
+    if (kbuf) kfree(kbuf);
     return (int)done;
 }
 
@@ -754,24 +814,31 @@ int vfs_write(vfs_node_t *node, uint32_t offset, const void *buf, uint32_t count
     if (node->type == VFS_NODE_CHARDEV)
         return node->ops->write(node, offset, buf, count);
     const uint8_t *in = (const uint8_t *)buf;
+    int is_user = ((uintptr_t)buf < 0x0000800000000000ULL);
+    uint32_t kcap = count < VFS_FS_LOCK_CHUNK ? count : VFS_FS_LOCK_CHUNK;
+    uint8_t *kbuf = (is_user && kcap) ? (uint8_t *)kmalloc(kcap) : NULL;
     uint32_t done = 0;
     while (done < count) {
         uint32_t chunk = count - done;
         if (chunk > VFS_FS_LOCK_CHUNK) chunk = VFS_FS_LOCK_CHUNK;
+        if (kbuf) memcpy(kbuf, in + done, chunk);
+        const void *src = kbuf ? kbuf : (in + done);
         vfs_fs_lock();
-        int r = node->ops->write(node, offset + done, in + done, chunk);
+        int r = node->ops->write(node, offset + done, src, chunk);
         /* mmap and pread must observe the same file contents. SQLite writes
          * database pages through pwrite while retaining read-only mappings. */
         if (r > 0 && node->type == VFS_NODE_FILE)
-            linux_compat_shm_update(node, offset + done, in + done, (uint32_t)r);
+            linux_compat_shm_update(node, offset + done, src, (uint32_t)r);
         vfs_fs_unlock();
         if (r < 0) {
+            if (kbuf) kfree(kbuf);
             if (done) break;
             return r;
         }
         done += (uint32_t)r;
         if ((uint32_t)r < chunk) break;
     }
+    if (kbuf) kfree(kbuf);
     if (done > 0) vfs_notify_node(node, LINUX_IN_MODIFY);
     return (int)done;
 }

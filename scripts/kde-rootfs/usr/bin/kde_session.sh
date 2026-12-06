@@ -7,7 +7,7 @@ export XDG_CACHE_HOME=/var/cache/hbos
 export XDG_DATA_HOME=/tmp/home/.local/share
 export XDG_DATA_DIRS=/usr/share:/usr/local/share XDG_CONFIG_DIRS=/etc/xdg
 export XDG_MENU_PREFIX=plasma- XDG_CURRENT_DESKTOP=KDE
-export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 LC_ALL=C.UTF-8
+export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 LC_ALL=C.UTF-8 TZ=CST-8
 export XCURSOR_THEME=breeze_cursors XCURSOR_SIZE=24
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-session
 export QT_QUICK_BACKEND=software QT_QPA_PLATFORM=wayland
@@ -82,20 +82,26 @@ show_konsole=${HBOS_SHOW_KONSOLE:-1}
 [ "$kde_light" = 1 ] && show_konsole=0
 /usr/lib/x86_64-linux-gnu/libexec/kactivitymanagerd > /var/cache/hbos/diag/kamd.log 2>&1 &
 /usr/bin/kded6 > /var/cache/hbos/diag/kded6.log 2>&1 &
+sleep 0.5
 /usr/bin/plasmashell > /var/cache/hbos/diag/plasmashell.log 2>&1 &
 PLASMA_PID=$!
 echo "HBOS_PLASMASHELL_PID=$PLASMA_PID"
 (
     w=0
-    while [ "$w" -lt 40 ] && kill -0 "$PLASMA_PID" 2>/dev/null; do
-        log_txt=$(< /var/cache/hbos/diag/plasmashell.log 2>/dev/null || true)
-        case "$log_txt" in
-            *"Plasma Shell startup completed"*)
-                echo "HBOS_KDE_READY" > /dev/console
-                break
-                ;;
-        esac
-        sleep 0.5
+    restarted=0
+    while [ "$w" -lt 22 ]; do
+        if [ -f /var/cache/hbos/diag/plasmashell.log ] && \
+           /usr/bin/grep -q "Plasma Shell startup completed" /var/cache/hbos/diag/plasmashell.log 2>/dev/null; then
+            echo "HBOS_KDE_READY" > /dev/console
+            break
+        fi
+        if ! kill -0 "$PLASMA_PID" 2>/dev/null && [ "$restarted" = 0 ]; then
+            restarted=1
+            echo "HBOS_PLASMASHELL_RETRY" > /dev/console
+            /usr/bin/plasmashell > /var/cache/hbos/diag/plasmashell.log 2>&1 &
+            PLASMA_PID=$!
+        fi
+        sleep 1
         w=$((w + 1))
     done
     if [ "$show_konsole" = 1 ]; then
@@ -104,6 +110,17 @@ uname -r
 /usr/bin/fastfetch
 EOF
         (/usr/bin/konsole --nofork --workdir /tmp/home) &
+    fi
+    if [ -e /etc/hbos-launch-mc ]; then
+        sleep 2
+        /usr/bin/mkdir -p /var/cache/hbos
+        mc_mode=$(cat /etc/hbos-launch-mc 2>/dev/null || echo direct)
+        echo "HBOS_MC_LAUNCH mode=$mc_mode wayland=${WAYLAND_DISPLAY:-missing} display=${DISPLAY:-}" > /dev/console
+        if [ "$mc_mode" = "hmcl" ]; then
+            /usr/bin/bash /usr/bin/minecraft-26.3 > /var/cache/hbos/hmcl.log 2>&1 &
+        else
+            /usr/bin/bash /usr/bin/minecraft-26.3-direct > /dev/console 2>&1 &
+        fi
     fi
 ) &
 if [ "$kde_light" = 0 ] && [ "${HBOS_NO_CHROMIUM:-0}" != 1 ] && [ ! -e /etc/hbos-no-chromium ]; then
@@ -137,31 +154,7 @@ if [ "$kde_light" = 0 ] && [ "${HBOS_NO_CHROMIUM:-0}" != 1 ] && [ ! -e /etc/hbos
         "$browser_url"
 ) &
 fi
-if [ -e /etc/hbos-launch-mc ]; then
-    (
-        i=0
-        while [ "$i" -lt 40 ]; do
-            log_txt=$(< /var/cache/hbos/diag/plasmashell.log 2>/dev/null || true)
-            case "$log_txt" in
-                *"Plasma Shell startup completed"*) break ;;
-            esac
-            sleep 0.5
-            i=$((i + 1))
-        done
-        /usr/bin/mkdir -p /var/cache/hbos
-        mc_mode=$(cat /etc/hbos-launch-mc 2>/dev/null || echo direct)
-        echo "HBOS_MC_LAUNCH mode=$mc_mode wayland=${WAYLAND_DISPLAY:-missing} display=${DISPLAY:-}" > /dev/console
-        if [ "$mc_mode" = "hmcl" ]; then
-            /usr/bin/bash /usr/bin/minecraft-26.3 > /var/cache/hbos/hmcl.log 2>&1 &
-            wait "$!"
-        else
-            /usr/bin/bash /usr/bin/minecraft-26.3-direct > /dev/console 2>&1
-        fi
-        MC_RC=$?
-        echo "HBOS_MC_EXIT=$MC_RC" >> /var/cache/hbos/mc-26.3.log
-        echo "HBOS_MC_EXIT=$MC_RC" > /dev/console
-    ) &
-fi
+# MC launch handled right after KDE ready in waiter subshell above.
 while kill -0 "$PLASMA_PID" 2>/dev/null; do
     sleep 10
 done

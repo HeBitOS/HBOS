@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,8 +76,24 @@ static uint32_t now_ms(void) {
     return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
 }
 
+static int virgl_scanout_active(void) {
+    int fd = open("/run/hbos-virgl-scanout", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    pid_t pid = (pid_t)atoi(buf);
+    if (pid <= 0 || kill(pid, 0) != 0) {
+        unlink("/run/hbos-virgl-scanout");
+        return 0;
+    }
+    return 1;
+}
+
 static void fb_flush_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) {
-    if (!g_fb || !g_shadow || !w || !h) return;
+    if (!g_fb || !g_shadow || !w || !h || virgl_scanout_active()) return;
     int32_t x0 = x < 0 ? 0 : x;
     int32_t y0 = y < 0 ? 0 : y;
     int32_t x1 = x + (int32_t)w;
@@ -218,7 +235,7 @@ static void fb_draw_cursor_surface(int32_t x, int32_t y,
 }
 
 static void fb_present_cursor(void) {
-    if (!g_fb || !g_cursor_dirty) return;
+    if (!g_fb || !g_cursor_dirty || virgl_scanout_active()) return;
     int had_old = g_cursor_drawn;
     int32_t old_x = g_cursor_drawn_x, old_y = g_cursor_drawn_y;
     uint32_t old_w = g_cursor_drawn_w, old_h = g_cursor_drawn_h;

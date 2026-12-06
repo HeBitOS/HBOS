@@ -107,7 +107,7 @@
 #define HBFS_NAME_MAX 56         /**< HBFS 磁盘 64B 表项中的文件名最大长度 */
 #define RAMFS_MAX_FILE_SIZE 131072 /**< ramfs/HBFS 单文件最大容量（字节） */
 
-#define FS_CHUNK_SHIFT 10u       /**< 每块 1024 项，固定地址不重搬迁 */
+#define FS_CHUNK_SHIFT 6u        /**< 每块 64 项（~10 连续页），避免大块连续物理内存碎片化分配失败 */
 #define FS_CHUNK_SIZE  (1u << FS_CHUNK_SHIFT)
 #define FS_MAX_CHUNKS  (FS_MAX_FILES / FS_CHUNK_SIZE)
 

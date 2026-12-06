@@ -2628,6 +2628,7 @@ int linux_compat_poll(linux_pollfd_t *fds, uint32_t count, int timeout_ms) {
     if (!task) return compat_set_errno(ESRCH);
     uint64_t deadline = timeout_deadline(timeout_ms);
     uint32_t spins = 0;
+    int poll_5s_logged = 0;
 
     for (;;) {
         int ready_count = 0;
@@ -2646,6 +2647,40 @@ int linux_compat_poll(linux_pollfd_t *fds, uint32_t count, int timeout_ms) {
         }
         if (ready_count || timeout_expired(timeout_ms, deadline))
             return ready_count;
+        if (!poll_5s_logged && spins == 300 && count > 0 &&
+            (strncmp(task->name, "Render", 6) == 0 ||
+             strncmp(task->name, "threaded", 8) == 0 ||
+             strncmp(task->name, "Ixeris", 6) == 0 ||
+             task->id >= 180)) {
+            static int poll_5s_budget = 16;
+            if (poll_5s_budget > 0) {
+                poll_5s_budget--;
+                poll_5s_logged = 1;
+                fd_entry_t *fe0 = (fds[0].fd >= 0) ? compat_fd(task, fds[0].fd) : NULL;
+                uint32_t m0 = (fds[0].fd >= 0) ? fd_ready_mask(task, fds[0].fd) : 0;
+                console_puts("[POLL-5S] tid=");
+                linux_ipc_put_udec(task->id);
+                console_puts(" name=");
+                console_puts(task->name);
+                console_puts(" to=");
+                linux_ipc_put_udec((uint32_t)(timeout_ms < 0 ? 999999 : timeout_ms));
+                console_puts(" n=");
+                linux_ipc_put_udec(count);
+                console_puts(" fd0=");
+                linux_ipc_put_udec((uint32_t)(fds[0].fd >= 0 ? fds[0].fd : 0));
+                console_puts(" ft=");
+                linux_ipc_put_udec(fe0 ? (uint32_t)fe0->type : 99u);
+                console_puts(" ev=");
+                linux_ipc_put_hex((uint16_t)fds[0].events);
+                console_puts(" m=");
+                linux_ipc_put_hex(m0);
+                if (fe0 && fe0->path[0]) {
+                    console_puts(" path=");
+                    console_puts(fe0->path);
+                }
+                console_putchar('\n');
+            }
+        }
         if (has_net) {
             extern void net_pump(void);
             net_pump();

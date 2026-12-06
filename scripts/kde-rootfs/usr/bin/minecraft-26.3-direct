@@ -1,8 +1,12 @@
 #!/usr/bin/bash
+# Unofficial HBOS compatibility launcher for Linux ABI / Wayland / VirGL testing.
+# NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+# Contains no Mojang/Microsoft game files or assets; requires user's own legally purchased copy.
 export JAVA_HOME=/usr/lib/jvm/java-25-openjdk
 export PATH="/usr/lib/jvm/java-25-openjdk/bin:$PATH"
 export LD_LIBRARY_PATH="/opt/minecraft/8888/.minecraft/versions/Fabulously Optimized/natives-linux-x86_64:/usr/lib/x86_64-linux-gnu:/usr/lib/jvm/java-25-openjdk/lib:/usr/lib/jvm/java-25-openjdk/lib/server:${LD_LIBRARY_PATH:-}"
 export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
+export ALSOFT_DRIVERS=${ALSOFT_DRIVERS:-null}
 export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland}
 # Mesa EGL 默认路径 eglGetDisplay(EGL_DEFAULT_DISPLAY) 在没有 X11 DISPLAY 的
 # 纯 Wayland 会话里会选中 DRI2/X11 平台并失败（err=0x3001 EGL_NOT_INITIALIZED，
@@ -18,6 +22,9 @@ if [ "${HBOS_FORCE_SW:-0}" != "1" ] && grep -q 0x1050 /sys/bus/pci/devices/*/dev
     export mesa_glthread=true
     export vblank_mode=0
     export MESA_NO_ERROR=1
+    if [ -f /usr/lib/libhbos_wl_virgl.so ]; then
+        export LD_PRELOAD="/usr/lib/libhbos_wl_virgl.so${LD_PRELOAD:+:$LD_PRELOAD}"
+    fi
 else
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=llvmpipe
@@ -25,6 +32,7 @@ else
     export LP_NATIVE_VECTOR_WIDTH=${LP_NATIVE_VECTOR_WIDTH:-256}
 fi
 cd "/opt/minecraft/8888/.minecraft/versions/Fabulously Optimized" || exit 1
+/usr/bin/mkdir -p logs/crash_assistant local/crash_assistant 2>/dev/null || true
 exec /usr/lib/jvm/java-25-openjdk/bin/java \
     -Dos.name=Linux \
     -XX:+ErrorFileToStdout \
@@ -36,4 +44,5 @@ exec /usr/lib/jvm/java-25-openjdk/bin/java \
     -XX:G1ReservePercent=15 \
     -XX:InitiatingHeapOccupancyPercent=20 \
     -XX:+UseStringDeduplication \
-    @"/opt/minecraft/8888/.minecraft/versions/Fabulously Optimized/mc.args" "$@"
+    @"/opt/minecraft/8888/.minecraft/versions/Fabulously Optimized/mc.args" \
+    --width 1280 --height 720 "$@"

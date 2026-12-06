@@ -147,18 +147,18 @@ first; shells additionally need pty and job control.
 ## Current Status & Launching Minecraft 26.3
 
 ### Where things stand
-* **Kernel & Linux ABI**: Physical RAM accounting fixed (ignores the `[3G, 4G)` PCI MMIO hole), `O_TMPFILE` returns `-EOPNOTSUPP`, `task_kill(pid, 0)` alive-check fixed, `%zu` stdio format support added, HPT package manager offline/cached search fixed, and `/tmp` now routes directly to real `tmpfs` (instead of the old `shm_names[]` overlay) so `ls` / `getdents64` / KIO see files in `/tmp/home/Desktop`.
-* **KDE Plasma 6 + Chromium**: `Xwayland` crash loop removed, `kwin_wayland` + `hbos_wl_fb` + `Konsole` + `plasmashell` (wallpaper + panel) + `Chromium` run under `-m 4096 -smp 4 -enable-kvm`. Desktop icon rendering and startup latency optimization are still being tuned.
-* **Minecraft 26.3 (Fabulously Optimized)**: Boots under OpenJDK 25 + Fabric + Wayland (`SDL_VIDEODRIVER=wayland`) to the Title Screen; in-world FPS benchmarking is in progress.
+* **Kernel & Linux ABI**: Physical RAM accounting fixed (ignores the `[3G, 4G)` PCI MMIO hole), `O_TMPFILE` returns `-EOPNOTSUPP`, `task_kill(pid, 0)` alive-check fixed, `%zu` stdio format support added, HPT package manager offline/cached search fixed, `/tmp` routes directly to real `tmpfs`, `FS_CHUNK_SHIFT=6` + ext2 demand-lookup fallback prevents fragmented world-save `NoSuchFileException`, and VirGL DRM/fence/ioctl paths are wired for Mesa 25.
+* **KDE Plasma 6 + Chromium**: `Xwayland` crash loop removed, `kwin_wayland` + `hbos_wl_fb` + `Konsole` + `plasmashell` (wallpaper + bottom taskbar `y=1032..1080`) + `Chromium` boot cleanly under `-m 6144M -smp 4 -enable-kvm` (`HBOS_KDE_READY` in ~13–21s).
+* **Minecraft 26.3 (Fabulously Optimized)**: Boots under OpenJDK 25 + Fabric + Sodium 0.9.2 + Wayland (`SDL_VIDEODRIVER=wayland`) + VirGL (`GALLIUM_DRIVER=virgl`, `/usr/lib/libhbos_wl_virgl.so`, `OpenGL 4.3 Core Profile`) in `1280x720` windowed mode (`fullscreen:false`, keeping the KDE bottom taskbar visible), creates and saves Singleplayer worlds (`r.-1.-1.mca`), and renders 3D gameplay with `F3` HUD (~14 fps on VirGL).
 
 ### How to launch Minecraft 26.3
-1. Boot the KDE disk image with KVM and at least 4 GiB RAM (`4096` MB):
+1. Boot the KDE disk image with KVM (`6144` MB RAM recommended for VirGL + MC 26.3):
    ```bash
-   # Software rendering (llvmpipe)
-   make run-kde KDE_MEM=4096 KDE_SMP=4
+   # VirGL 3D hardware acceleration (recommended; requires host OpenGL / /dev/dri/renderD128)
+   make run-kde-gl KDE_MEM=6144 KDE_SMP=4
 
-   # VirGL 3D hardware acceleration (when host OpenGL / /dev/dri/renderD128 is available)
-   make run-kde-gl KDE_MEM=4096 KDE_SMP=4
+   # Software rendering fallback (llvmpipe)
+   make run-kde KDE_MEM=4096 KDE_SMP=4
    ```
    Press `Enter` (`[H / G / Enter]`) at the HBOS boot menu to launch the graphical session.
 2. Once inside KDE:
@@ -168,7 +168,12 @@ first; shells additionally need pty and job control.
      /usr/bin/minecraft-26.3-direct
      ```
    * Or touch `/etc/hbos-launch-mc` before booting to auto-launch Minecraft on session start (logs to `/var/cache/hbos/mc-26.3.log`).
-   * `minecraft-26.3-direct` auto-selects `GALLIUM_DRIVER=virpipe` if VirtIO-GPU (`0x1050` + `/dev/dri/renderD128`) is present, otherwise falls back to `llvmpipe`.
+   * `minecraft-26.3-direct` auto-selects `GALLIUM_DRIVER=virgl` + `/usr/lib/libhbos_wl_virgl.so` when VirtIO-GPU (`0x1050` + `/dev/dri/renderD128`) is present (with `ALSOFT_DRIVERS=null` and `1280x720` windowed mode so the KDE bottom taskbar remains visible), otherwise falls back to `llvmpipe`.
+
+### Legal & Trademark Disclaimer
+* **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
+* "Minecraft" is a trademark of Mojang Synergies AB / Microsoft Corporation. Java/OpenJDK, KDE Plasma, Chromium, and Mesa are trademarks of their respective owners.
+* This repository, its launch scripts, and its release artifacts do **not** include, bundle, redistribute, or crack any Minecraft JARs, game assets, Mojang binaries, or proprietary Microsoft software. Users must supply their own legally purchased copy and comply with the Minecraft EULA. All references and demo footage are strictly for non-commercial OS Linux-ABI / Wayland / VirGL compatibility research and testing.
 
 ## Troubleshooting
 

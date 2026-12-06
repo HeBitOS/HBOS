@@ -85,8 +85,11 @@ typedef struct {
     uint64_t used_phys;
 } gpu_vq_t;
 
-#define VIRTIO_GPU_MAX_CMD_BUF     524288U
-#define VIRTIO_GPU_CMD_BUF_PAGES   ((VIRTIO_GPU_MAX_CMD_BUF + 4096U) / 4096U)
+#define VIRTIO_GPU_MAX_CMD_BUF     (2U * 1024U * 1024U)
+#define VIRTIO_GPU_INIT_CMD_BUF    524288U
+#define VIRTIO_GPU_CMD_BUF_PAGES   ((VIRTIO_GPU_INIT_CMD_BUF + 4096U) / 4096U)
+
+extern uint64_t pit_get_ticks(void);
 
 static struct {
     int ready;
@@ -231,8 +234,9 @@ static int virtio_gpu_cmd(const void *req, uint32_t req_len,
         (uint32_t)vq->notify_off * g_vgpu.notify_mult);
     *notify = 0;
 
+    uint64_t start_tick = pit_get_ticks();
     int rc = -1;
-    for (uint32_t spin = 0; spin < 4000000U; spin++) {
+    for (uint32_t spin = 0; spin < 200000000U; spin++) {
         __asm__ volatile("lfence" ::: "memory");
         if (vq->used->idx != vq->last_used) {
             vq->last_used = vq->used->idx;
@@ -241,6 +245,9 @@ static int virtio_gpu_cmd(const void *req, uint32_t req_len,
             rc = (rh->type >= VIRTIO_GPU_RESP_OK_NODATA &&
                   rh->type < VIRTIO_GPU_RESP_ERR_UNSPEC) ? 0 : -1;
             break;
+        }
+        if ((spin & 0x3FFFU) == 0 && spin > 0) {
+            if ((uint64_t)(pit_get_ticks() - start_tick) >= 3000ULL) break;
         }
         __asm__ volatile("pause");
     }
